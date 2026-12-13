@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0
 # Build the kernel-sl7 RPM for the Surface Laptop 7 (Snapdragon X Elite).
 #
-#   build-kernel.sh [--src DIR] [--jobs N] [--out DIR]
+#   build-kernel.sh [--src DIR] [--build DIR] [--jobs N] [--out DIR]
 #
 # Without --src, the Ubuntu base (tag Ubuntu-7.3.0-5.5 of the "stonking"
 # tree) is cloned into ./work/linux and our patches are applied with git am.
 # With --src, DIR must already contain the patched tree.
+# --build reuses an existing build directory (make O=DIR) instead of OUT/build.
 #
 # Build deps (Fedora): gcc make flex bison bc openssl-devel elfutils-libelf-devel
 #   dwarves perl rpm-build dtc python3 systemd-ukify stubble git
@@ -15,13 +16,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BASE_REPO=https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/stonking
 BASE_TAG=Ubuntu-7.3.0-5.5
 KVER=7.3.0-rc3-sl7
-SRC="" JOBS=$(( $(nproc) * 3 / 4 )) OUT=$HERE/work
+SRC="" B="" JOBS=$(( $(nproc) * 3 / 4 )) OUT=$HERE/work
 while [ $# -gt 0 ]; do
 	case $1 in
 	--src) SRC=$(realpath "$2"); shift 2 ;;
+	--build) B=$(realpath "$2"); shift 2 ;;
 	--jobs) JOBS=$2; shift 2 ;;
 	--out) OUT=$(realpath -m "$2"); shift 2 ;;
-	*) echo "usage: $0 [--src DIR] [--jobs N] [--out DIR]"; exit 2 ;;
+	*) echo "usage: $0 [--src DIR] [--build DIR] [--jobs N] [--out DIR]"; exit 2 ;;
 	esac
 done
 mkdir -p "$OUT"
@@ -41,9 +43,9 @@ if [ -z "$SRC" ]; then
 	fi
 fi
 
-B=$OUT/build
+B=${B:-$OUT/build}
 mkdir -p "$B"
-cp "$HERE/config-$KVER" "$B/.config"
+cmp -s "$HERE/config-$KVER" "$B/.config" || cp "$HERE/config-$KVER" "$B/.config"
 make -C "$SRC" O="$B" LOCALVERSION= olddefconfig
 nice -n 19 make -C "$SRC" O="$B" LOCALVERSION= -j"$JOBS" Image modules dtbs
 REL=$(cat "$B/include/config/kernel.release")

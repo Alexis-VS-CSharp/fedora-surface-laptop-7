@@ -10,10 +10,9 @@ Version:        7.3.0~rc3
 Release:        1%{?dist}
 Summary:        Linux kernel for the Microsoft Surface Laptop 7 (Snapdragon X Elite)
 License:        GPL-2.0-only
-URL:            https://github.com/
+URL:            https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7
 ExclusiveArch:  aarch64
 AutoReqProv:    no
-Provides:       kernel-uname-r = %{sl7_kver}
 Provides:       installonlypkg(kernel)
 Requires(posttrans): systemd-udev dracut grubby
 Requires(preun): systemd-udev
