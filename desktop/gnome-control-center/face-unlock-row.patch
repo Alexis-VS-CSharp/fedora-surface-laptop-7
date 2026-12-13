@@ -1,0 +1,193 @@
+diff -ru gnome-control-center-51.2.1.orig/panels/system/users/cc-user-page.blp gnome-control-center-51.2.1/panels/system/users/cc-user-page.blp
+--- gnome-control-center-51.2.1.orig/panels/system/users/cc-user-page.blp	2026-12-13 20:22:35.067896666 +0100
++++ gnome-control-center-51.2.1/panels/system/users/cc-user-page.blp	2026-12-13 20:22:43.147090344 +0100
+@@ -102,6 +102,14 @@
+             activated => $change_fingerprint(template);
+           }
+ 
++          $CcListRow face_row {
++            visible: false;
++            /* title set in cc-user-page.c (face-unlock-settings translation domain) */
++            activatable: true;
++            show-arrow: true;
++            activated => $change_face(template);
++          }
++
+           Adw.ActionRow auto_login_row {
+             title: _("A_utomatic Login");
+             use-underline: true;
+diff -ru gnome-control-center-51.2.1.orig/panels/system/users/cc-user-page.c gnome-control-center-51.2.1/panels/system/users/cc-user-page.c
+--- gnome-control-center-51.2.1.orig/panels/system/users/cc-user-page.c	2026-12-13 20:22:35.079896259 +0100
++++ gnome-control-center-51.2.1/panels/system/users/cc-user-page.c	2026-12-13 20:22:43.147255026 +0100
+@@ -43,6 +43,7 @@
+ #include <config.h>
+ #include <errno.h>
+ #include <gio/gio.h>
++#include <gio/gdesktopappinfo.h>
+ #include <glib/gi18n.h>
+ #include <gtk/gtk.h>
+ #include <locale.h>
+@@ -67,6 +68,7 @@
+     GtkSwitch *auto_login_switch;
+     AdwPreferencesGroup *button_group;
+     CcListRow *fingerprint_row;
++    CcListRow *face_row;
+     CcListRow *language_row;
+     AdwEntryRow *fullname_row;
+ #ifdef HAVE_MALCONTENT
+@@ -83,6 +85,7 @@
+     GSettings *login_screen_settings;
+     GPermission *permission;
+     CcFingerprintManager *fingerprint_manager;
++    GPtrArray *face_monitors;
+ 
+     gboolean locked;
+     gboolean editable;
+@@ -374,6 +377,113 @@
+     adw_dialog_present (ADW_DIALOG (dialog), GTK_WIDGET (self));
+ }
+ 
++/* Reconnaissance faciale (Howdy) : la gestion se fait dans l'application
++ * face-unlock-settings ; la ligne n'apparaît que si elle est installée. */
++#define FACE_UNLOCK_DESKTOP_ID "org.sl7.FaceUnlock.desktop"
++
++static gboolean
++file_has_active_line (const gchar *path, const gchar *needle, const gchar *prefix)
++{
++    g_autofree gchar *contents = NULL;
++    g_auto(GStrv) lines = NULL;
++
++    if (!g_file_get_contents (path, &contents, NULL, NULL))
++        return FALSE;
++
++    lines = g_strsplit (contents, "\n", -1);
++    for (gchar **l = lines; *l; l++) {
++        g_autofree gchar *line = g_strstrip (g_strdup (*l));
++        if (line[0] == '#' || line[0] == ';')
++            continue;
++        if (prefix && !g_str_has_prefix (line, prefix))
++            continue;
++        if (strstr (line, needle))
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static gboolean
++face_unlock_is_enabled (ActUser *user)
++{
++    g_autofree gchar *model = g_strdup_printf ("/etc/howdy/models/%s.dat", act_user_get_user_name (user));
++    g_autofree gchar *config = NULL;
++    gboolean disabled = FALSE;
++
++    if (!g_file_test (model, G_FILE_TEST_EXISTS))
++        return FALSE;
++
++    if (g_file_get_contents ("/etc/howdy/config.ini", &config, NULL, NULL)) {
++        g_auto(GStrv) lines = g_strsplit (config, "\n", -1);
++        for (gchar **l = lines; *l; l++) {
++            g_auto(GStrv) kv = g_strsplit (*l, "=", 2);
++            if (kv[0] && kv[1] && g_strcmp0 (g_strstrip (kv[0]), "disabled") == 0)
++                disabled = g_ascii_strcasecmp (g_strstrip (kv[1]), "true") == 0;
++        }
++    }
++    if (disabled)
++        return FALSE;
++
++    return file_has_active_line ("/etc/pam.d/gdm-password", "pam_howdy.so", "auth")
++           || file_has_active_line ("/etc/pam.d/sudo", "pam_howdy.so", "auth");
++}
++
++static void
++update_face_row_state (CcUserPage *self)
++{
++    g_autoptr(GDesktopAppInfo) info = NULL;
++    gboolean visible;
++
++    if (!self->user)
++        return;
++
++    info = g_desktop_app_info_new (FACE_UNLOCK_DESKTOP_ID);
++    visible = info != NULL && act_user_get_uid (self->user) == getuid ();
++    gtk_widget_set_visible (GTK_WIDGET (self->face_row), visible);
++    if (!visible)
++        return;
++    /* strings translated by the face-unlock-settings package */
++    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->face_row),
++                                   g_dgettext ("face-unlock-settings", "Face Recognition"));
++    cc_list_row_set_secondary_label (self->face_row,
++                                     g_dgettext ("face-unlock-settings",
++                                                 face_unlock_is_enabled (self->user) ? "On" : "Off"));
++}
++
++static void
++setup_face_monitors (CcUserPage *self)
++{
++    const gchar *dirs[] = { "/etc/howdy", "/etc/howdy/models", "/etc/pam.d" };
++
++    if (self->face_monitors)
++        return;
++
++    self->face_monitors = g_ptr_array_new_with_free_func (g_object_unref);
++    for (guint i = 0; i < G_N_ELEMENTS (dirs); i++) {
++        g_autoptr(GFile) dir = g_file_new_for_path (dirs[i]);
++        GFileMonitor *mon = g_file_monitor_directory (dir, G_FILE_MONITOR_NONE, NULL, NULL);
++        if (!mon)
++            continue;
++        g_signal_connect_object (mon, "changed", G_CALLBACK (update_face_row_state), self, G_CONNECT_SWAPPED);
++        g_ptr_array_add (self->face_monitors, mon);
++    }
++}
++
++static void
++change_face (CcUserPage *self)
++{
++    g_autoptr(GDesktopAppInfo) info = g_desktop_app_info_new (FACE_UNLOCK_DESKTOP_ID);
++    g_autoptr(GdkAppLaunchContext) ctx = NULL;
++    g_autoptr(GError) error = NULL;
++
++    if (!info)
++        return;
++
++    ctx = gdk_display_get_app_launch_context (gtk_widget_get_display (GTK_WIDGET (self)));
++    if (!g_app_info_launch (G_APP_INFO (info), NULL, G_APP_LAUNCH_CONTEXT (ctx), &error))
++        g_warning ("Failed to launch face recognition settings: %s", error->message);
++}
++
+ static void
+ delete_user_done (ActUserManager *manager, GAsyncResult *res, void *user_data)
+ {
+@@ -546,6 +656,7 @@
+     CcUserPage *self = CC_USER_PAGE (object);
+ 
+     g_clear_object (&self->login_screen_settings);
++    g_clear_pointer (&self->face_monitors, g_ptr_array_unref);
+ 
+     G_OBJECT_CLASS (cc_user_page_parent_class)->dispose (object);
+ }
+@@ -630,6 +741,7 @@
+     gtk_widget_class_bind_template_child (widget_class, CcUserPage, auto_login_switch);
+     gtk_widget_class_bind_template_child (widget_class, CcUserPage, button_group);
+     gtk_widget_class_bind_template_child (widget_class, CcUserPage, fingerprint_row);
++    gtk_widget_class_bind_template_child (widget_class, CcUserPage, face_row);
+     gtk_widget_class_bind_template_child (widget_class, CcUserPage, fullname_row);
+     gtk_widget_class_bind_template_child (widget_class, CcUserPage, language_row);
+ #ifdef HAVE_MALCONTENT
+@@ -645,6 +757,7 @@
+     gtk_widget_class_bind_template_callback (widget_class, account_type_changed);
+     gtk_widget_class_bind_template_callback (widget_class, autologin_changed);
+     gtk_widget_class_bind_template_callback (widget_class, change_fingerprint);
++    gtk_widget_class_bind_template_callback (widget_class, change_face);
+     gtk_widget_class_bind_template_callback (widget_class, show_language_chooser);
+     gtk_widget_class_bind_template_callback (widget_class, change_password);
+     gtk_widget_class_bind_template_callback (widget_class, fullname_entry_apply_cb);
+@@ -742,6 +855,9 @@
+ 
+     update_fingerprint_row_state (self, NULL, self->fingerprint_manager);
+ 
++    setup_face_monitors (self);
++    update_face_row_state (self);
++
+     cc_permission_infobar_set_permission (self->permission_infobar, permission);
+     g_object_bind_property (permission, "allowed", self, "locked", G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
+     g_signal_connect_object (permission, "notify", G_CALLBACK (update_editable_state), self, G_CONNECT_SWAPPED);

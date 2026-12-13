@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Plug the Surface Laptop 7 IR camera (VD55G0) into Howdy (idempotent).
+
+- installs recorders/vd55g0_reader.py,
+- adds the "vd55g0" recording_plugin branch to recorders/video_capture.py,
+- lets `howdy test` run with that plugin,
+- on first run only, points /etc/howdy/config.ini at the IR camera.
+Run as root; called by the howdy-sl7 package after every Howdy update.
+"""
+import os
+import re
+import shutil
+import sys
+import sysconfig
+
+READER = "/usr/share/howdy-sl7/vd55g0_reader.py"
+CONFIG = "/etc/howdy/config.ini"
+STAMP = "/var/lib/howdy-sl7/configured"
+
+
+def howdy_dir():
+	d = os.path.join(sysconfig.get_paths()["purelib"], "howdy")
+	return d if os.path.isdir(os.path.join(d, "recorders")) else None
+
+
+def patch_video_capture(path):
+	s = open(path).read()
+	if "vd55g0" in s:
+		return False
+	anchor = "\t\telse:\n\t\t\t# Start video capture on the IR camera through OpenCV"
+	if anchor not in s:
+		sys.exit("howdy-sl7: unexpected video_capture.py, Howdy changed?")
+	branch = ('\t\telif recording_plugin == "vd55g0":\n'
+		"\t\t\t# Surface Laptop 7 IR camera (Y10P via CAMSS)\n"
+		"\t\t\tfrom recorders.vd55g0_reader import vd55g0_reader\n"
+		"\t\t\tself.internal = vd55g0_reader(\n"
+		'\t\t\t\texposure=self.config.getint("video", "vd55g0_exposure", fallback=300),\n'
+		'\t\t\t\tgain=self.config.getint("video", "vd55g0_gain", fallback=0))\n\n')
+	open(path, "w").write(s.replace(anchor, branch + anchor, 1))
+	return True
+
+
+def patch_test(path):
+	s = open(path).read()
+	old = 'fallback="opencv") != "opencv":'
+	if old in s:
+		open(path, "w").write(s.replace(old, 'fallback="opencv") not in ("opencv", "vd55g0"):'))
+		return True
+	return False
+
+
+def configure():
+	if os.path.exists(STAMP) or not os.path.exists(CONFIG):
+		return False
+	s = open(CONFIG).read()
+	for sec, key, val in (("video", "device_path", "/dev/media0"), ("video", "recording_plugin", "vd55g0"),
+			("video", "dark_threshold", "90"), ("video", "vd55g0_exposure", "300"),
+			("video", "vd55g0_gain", "0")):
+		m = re.search(r"(?m)^%s\s*=.*$" % re.escape(key), s)
+		if m:
+			s = s[:m.start()] + "%s = %s" % (key, val) + s[m.end():]
+		else:
+			s = s.replace("[%s]\n" % sec, "[%s]\n%s = %s\n" % (sec, key, val), 1)
+	open(CONFIG, "w").write(s)
+	os.makedirs(os.path.dirname(STAMP), exist_ok=True)
+	open(STAMP, "w").close()
+	return True
+
+
+def main():
+	d = howdy_dir()
+	if not d:
+		print("howdy-sl7: Howdy not installed, nothing to do")
+		return
+	shutil.copyfile(READER, os.path.join(d, "recorders", "vd55g0_reader.py"))
+	changed = patch_video_capture(os.path.join(d, "recorders", "video_capture.py"))
+	changed |= patch_test(os.path.join(d, "cli", "test.py"))
+	changed |= configure()
+	print("howdy-sl7: Howdy wired to the IR camera" + ("" if changed else " (already done)"))
+
+
+if __name__ == "__main__":
+	main()

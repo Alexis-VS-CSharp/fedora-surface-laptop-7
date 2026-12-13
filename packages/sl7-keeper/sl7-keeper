@@ -1,0 +1,124 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# sl7-keeper: after a dnf transaction, puts the SL7 patches back on the Fedora packages we
+# modify (GNOME Settings face unlock row, GNOME Boxes on aarch64...).
+#
+# Each directory /usr/share/sl7-keeper/patched/<source-package>/ holds *.patch files.
+# When Fedora updates <source-package>, sl7-keeper downloads the new Fedora source package,
+# adds our patches, rebuilds it as the unprivileged "sl7-build" user and installs it
+# (release suffix .sl7.1). If the patches no longer apply, the Fedora version stays
+# installed and the user gets a notification.
+#
+#   sl7-keeper            repair what needs it (run by sl7-keeper.service)
+#   sl7-keeper --check    only show what would be done
+set -uo pipefail
+
+PATCHED=/usr/share/sl7-keeper/patched
+WORK=/var/cache/sl7-keeper
+STATE=/var/lib/sl7-keeper
+BUILDER=sl7-build
+CHECK=0
+[ "${1:-}" = --check ] && CHECK=1
+
+log() { echo "[sl7-keeper] $*"; }
+
+notify() { # urgency title text: every graphical session
+	local bus uid user
+	for bus in /run/user/*/bus; do
+		[ -S "$bus" ] || continue
+		uid=$(basename "$(dirname "$bus")")
+		user=$(id -nu "$uid" 2>/dev/null) || continue
+		runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+			notify-send -a "SL7" -i system-software-update-symbolic -u "$1" "$2" "$3" 2>/dev/null || true
+	done
+}
+
+as_builder() { runuser -u "$BUILDER" -- "$@"; }
+
+wait_rpm_idle() {
+	local quiet=0
+	for _ in $(seq 1 360); do
+		if pgrep -x 'dnf|dnf5|rpm|rpmbuild|packagekitd|dnf-automatic' >/dev/null; then quiet=0; else quiet=$((quiet + 1)); fi
+		[ $quiet -ge 6 ] && return 0
+		sleep 5
+	done
+	return 1
+}
+
+spec_localize() { # spec new-release version patches...
+	as_builder python3 -I - "$@" <<'EOF'
+import re, sys, time
+path, rel, ver, *patches = sys.argv[1:]
+s = open(path).read()
+s, n1 = re.subn(r"(?m)^Release:\s*.*$", "Release:        %s%%{?dist}" % rel, s, count=1)
+lines = "".join("\nPatch%d:      %s" % (9000 + i, p) for i, p in enumerate(patches))
+s, n2 = re.subn(r"(?m)^(Source0?:.*)$", r"\1\n# SL7 (sl7-keeper)" + lines.replace("\\", r"\\"), s, count=1)
+m = re.search(r"(?m)^%autosetup\b.*$", s)
+if not (n1 and n2 and m):
+	sys.exit("unexpected spec (Release/Source0/%autosetup)")
+if not re.search(r"\s-p\d", m.group(0)):
+	s = s[:m.start()] + m.group(0) + " -p1" + s[m.end():]
+s, _ = re.subn(r"(?m)^%changelog$", "%%changelog\n* %s sl7-keeper - %s-%s\n- SL7 patches: %s\n"
+	% (time.strftime("%a %b %d %Y"), ver, rel, ", ".join(patches)), s, count=1)
+open(path, "w").write(s)
+EOF
+}
+
+rebuild() { # source-package-name
+	local name=$1 pdir=$PATCHED/$1 VR V R BASE NEWR TOP SPEC SRPMF subs patches f rc
+	rpm -q "$name" >/dev/null 2>&1 || return 0
+	VR=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$name" | sort -V | tail -1)
+	[[ "$VR" == *sl7* ]] && return 0
+	V=${VR%%-*}; R=${VR#*-}; BASE=$(sed -E 's/\.fc[0-9]+$//' <<<"$R"); NEWR="$BASE.sl7.1"
+	[ -e "$STATE/failed-$name-$V-$BASE" ] && return 0
+	if [ $CHECK = 1 ]; then log "to do: rebuild $name $VR as $V-$NEWR"; return 0; fi
+	patches=$(cd "$pdir" && ls ./*.patch | sed 's|^\./||')
+	subs=$(rpm -qa --qf '%{NAME} %{SOURCERPM}\n' | awk -v s="$name-$VR.src.rpm" '$2 == s {print $1}' | sort -u)
+	notify low "SL7" "Fedora updated $name ($V): re-applying the SL7 changes in the background…"
+	TOP=$WORK/$name/$V-$BASE
+	mkdir -p "$TOP"; chown "$BUILDER:" "$WORK" "$WORK/$name" "$TOP"
+	as_builder mkdir -p "$TOP"/{SOURCES,SPECS,SRPM,BUILD,RPMS,SRPMS}
+	(
+		set -e
+		ls "$TOP"/SRPM/*.src.rpm >/dev/null 2>&1 \
+			|| as_builder dnf download -q --source --repo=fedora --repo=updates --destdir "$TOP/SRPM" "$name-$VR"
+		SRPMF=$(ls "$TOP"/SRPM/*.src.rpm | head -1)
+		rpm -K "$SRPMF" >/dev/null        # Fedora signature
+		cd "$TOP/SOURCES" && as_builder sh -c "rpm2cpio '$SRPMF' | cpio -idmu --quiet"
+		as_builder sh -c "mv -f '$TOP'/SOURCES/*.spec '$TOP/SPECS/'"
+		for f in $patches; do as_builder cp "$pdir/$f" "$TOP/SOURCES/"; done
+		SPEC=$(ls "$TOP"/SPECS/*.spec)
+		# shellcheck disable=SC2086
+		spec_localize "$SPEC" "$NEWR" "$V" $patches
+		dnf builddep -y -q "$SPEC" > "$TOP/builddep.log" 2>&1
+		as_builder rpmbuild -bp --define "_topdir $TOP" "$SPEC" > "$TOP/prep.log" 2>&1 || exit 3
+		as_builder nice -n 19 rpmbuild -bb --nocheck --define "_topdir $TOP" "$SPEC" > "$TOP/build.log" 2>&1
+		files=()
+		for s in $subs; do
+			f=$(ls "$TOP"/RPMS/*/"$s-$V-$NEWR".*.rpm 2>/dev/null | head -1)
+			[ -n "$f" ] && files+=("$f")
+		done
+		[ ${#files[@]} -gt 0 ]
+		wait_rpm_idle
+		dnf install -y -q "${files[@]}"
+	)
+	rc=$?
+	if [ $rc = 0 ]; then
+		log "$name $V rebuilt with the SL7 patches"
+		notify low "SL7" "$name $V: SL7 changes re-applied."
+		return 0
+	fi
+	mkdir -p "$STATE"; echo "rc=$rc" > "$STATE/failed-$name-$V-$BASE"
+	local why="the build failed (log: $TOP/build.log)"
+	[ $rc = 3 ] && why="the SL7 patches no longer apply to $V (log: $TOP/prep.log)"
+	log "$name: $why"
+	notify normal "SL7: $name not patched" "$why. The Fedora version stays installed without the SL7 changes; please report it."
+}
+
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+id "$BUILDER" >/dev/null 2>&1 || { log "user $BUILDER missing"; exit 1; }
+[ $CHECK = 1 ] || wait_rpm_idle || { log "dnf still busy, giving up for now"; exit 0; }
+for d in "$PATCHED"/*/; do
+	[ -d "$d" ] && rebuild "$(basename "$d")"
+done
+exit 0

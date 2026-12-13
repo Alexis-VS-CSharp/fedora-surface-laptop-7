@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Surface Laptop 7 13.8" (romulus13): I2C HID touchscreen.
+ *
+ * The 13.8" model has an I2C touchscreen (the 15" one is SPI): HID over I2C
+ * at 0x34 on i2c8 (QUP 0xa80000, 400 kHz), interrupt GPIO38 (level low),
+ * reset GPIO31 (active low), powered by the gtch_power regulator.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&i2c8 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@34 {
+		compatible = "hid-over-i2c";
+		reg = <0x34>;
+		hid-descr-addr = <0x0>;
+		interrupts-extended = <&tlmm 38 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&gtch_power>;
+		pinctrl-0 = <&sl7_ts_i2c_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&tlmm {
+	sl7_ts_i2c_default: sl7-ts-i2c-default-state {
+		int-n-pins {
+			pins = "gpio38";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		reset-n-pins {
+			pins = "gpio31";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};

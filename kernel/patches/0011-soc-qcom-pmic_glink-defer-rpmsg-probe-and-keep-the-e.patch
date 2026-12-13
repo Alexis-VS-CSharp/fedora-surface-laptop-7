@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Sun, 13 Dec 2026 19:56:34 +0100
+Subject: [PATCH 11/15] soc: qcom: pmic_glink: defer rpmsg probe and keep the
+ early channel (SL7 EL2)
+
+---
+ drivers/soc/qcom/pmic_glink.c | 41 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index 304226157..b74644c45 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -53,8 +53,17 @@ struct pmic_glink {
+ };
+ 
+ static struct pmic_glink *__pmic_glink;
++/*
++ * rpmsg channel that showed up before the platform device probed (remote
++ * processor already running, e.g. attached after an EL2 boot). Failing the
++ * rpmsg probe would close the glink channel and the remote would never
++ * reopen it, so keep it here until pmic_glink_probe() picks it up.
++ */
++static struct rpmsg_device *__pmic_glink_pending_rpdev;
+ static DEFINE_MUTEX(__pmic_glink_lock);
+ 
++static void pmic_glink_attach_rpdev(struct pmic_glink *pg, struct rpmsg_device *rpdev);
++
+ struct pmic_glink_client {
+ 	struct list_head node;
+ 
+@@ -157,6 +166,9 @@ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 	struct pmic_glink *pg = dev_get_drvdata(&rpdev->dev);
+ 	unsigned long flags;
+ 
++	if (!pg)
++		return 0;
++
+ 	if (len < sizeof(*hdr)) {
+ 		dev_warn(pg->dev, "ignoring truncated message\n");
+ 		return 0;
+@@ -249,19 +261,28 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	guard(mutex)(&__pmic_glink_lock);
+ 	pg = __pmic_glink;
+-	if (!pg)
+-		return dev_err_probe(&rpdev->dev, -ENODEV, "no pmic_glink device to attach to\n");
++	if (!pg) {
++		dev_info(&rpdev->dev, "pmic_glink not ready, keeping channel for later\n");
++		__pmic_glink_pending_rpdev = rpdev;
++		return 0;
++	}
+ 
+-	dev_set_drvdata(&rpdev->dev, pg);
++	pmic_glink_attach_rpdev(pg, rpdev);
++
++	return 0;
++}
++
++/* called with __pmic_glink_lock held */
++static void pmic_glink_attach_rpdev(struct pmic_glink *pg, struct rpmsg_device *rpdev)
++{
+ 	pg->pdr_available = rpdev->id.driver_data;
+ 
+ 	guard(mutex)(&pg->state_lock);
++	dev_set_drvdata(&rpdev->dev, pg);
+ 	pg->ept = rpdev->ept;
+ 	if (!pg->pdr_available)
+ 		pg->pdr_state = SERVREG_SERVICE_STATE_UP;
+ 	pmic_glink_state_notify_clients(pg);
+-
+-	return 0;
+ }
+ 
+ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
+@@ -269,8 +290,10 @@ static void pmic_glink_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	struct pmic_glink *pg;
+ 
+ 	guard(mutex)(&__pmic_glink_lock);
++	if (__pmic_glink_pending_rpdev == rpdev)
++		__pmic_glink_pending_rpdev = NULL;
+ 	pg = __pmic_glink;
+-	if (!pg)
++	if (!pg || dev_get_drvdata(&rpdev->dev) != pg)
+ 		return;
+ 
+ 	guard(mutex)(&pg->state_lock);
+@@ -353,6 +376,12 @@ static int pmic_glink_probe(struct platform_device *pdev)
+ 
+ 	mutex_lock(&__pmic_glink_lock);
+ 	__pmic_glink = pg;
++	if (__pmic_glink_pending_rpdev) {
++		dev_info(&pdev->dev, "attaching to already open %s channel\n",
++			 __pmic_glink_pending_rpdev->id.name);
++		pmic_glink_attach_rpdev(pg, __pmic_glink_pending_rpdev);
++		__pmic_glink_pending_rpdev = NULL;
++	}
+ 	mutex_unlock(&__pmic_glink_lock);
+ 
+ 	return 0;

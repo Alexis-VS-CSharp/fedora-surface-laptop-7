@@ -1,0 +1,6 @@
+# Surface Laptop 7: start iptsd for the touchpad on every event except removal
+# (the stock rule only matches ACTION==add).
+SUBSYSTEM=="hidraw", ACTION!="remove", TAG+="systemd", \
+	PROGRAM="/usr/bin/iptsd-check-device --quiet $env{DEVNAME}", \
+	PROGRAM="/bin/systemd-escape --path $env{DEVNAME}", \
+	ENV{SYSTEMD_WANTS}+="iptsd@$result.service"

@@ -1,0 +1,802 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Sun, 13 Dec 2026 19:57:48 +0100
+Subject: [PATCH 15/15] media: i2c: add minimal ST VD55G0 IR sensor driver
+ (Surface Laptop 7)
+
+Boot and mode sequence replayed from the Windows sensor module. The
+552-byte firmware patch is loaded with request_firmware() and must be
+extracted from the user's Windows installation (sl7-ir-firmware).
+---
+ drivers/media/i2c/Kconfig         |  12 +
+ drivers/media/i2c/Makefile        |   1 +
+ drivers/media/i2c/vd55g0.c        | 697 ++++++++++++++++++++++++++++++
+ drivers/media/i2c/vd55g0_tables.h |  40 ++
+ 4 files changed, 750 insertions(+)
+ create mode 100644 drivers/media/i2c/vd55g0.c
+ create mode 100644 drivers/media/i2c/vd55g0_tables.h
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007f9..46b10b681 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -838,6 +838,18 @@ config VIDEO_T4KA3
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called t4ka3.
+ 
++config VIDEO_VD55G0
++	tristate "ST VD55G0 IR sensor support (Surface Laptop 7)"
++	select V4L2_CCI_I2C
++	depends on GPIOLIB
++	help
++	  Minimal Video4Linux2 driver for the ST VD55G0 global shutter IR
++	  sensor of the Surface Laptop 7 Windows Hello camera. Needs a
++	  firmware patch extracted from Windows (sl7-ir-firmware).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called vd55g0.
++
+ config VIDEO_VD55G1
+ 	tristate "ST VD55G1 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd5724..71ec4a619 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -166,6 +166,7 @@ obj-$(CONFIG_VIDEO_TW9910) += tw9910.o
+ obj-$(CONFIG_VIDEO_UDA1342) += uda1342.o
+ obj-$(CONFIG_VIDEO_UPD64031A) += upd64031a.o
+ obj-$(CONFIG_VIDEO_UPD64083) += upd64083.o
++obj-$(CONFIG_VIDEO_VD55G0) += vd55g0.o
+ obj-$(CONFIG_VIDEO_VD55G1) += vd55g1.o
+ obj-$(CONFIG_VIDEO_VD56G3) += vd56g3.o
+ obj-$(CONFIG_VIDEO_VGXY61) += vgxy61.o
+diff --git a/drivers/media/i2c/vd55g0.c b/drivers/media/i2c/vd55g0.c
+new file mode 100644
+index 000000000..f2187a8cd
+--- /dev/null
++++ b/drivers/media/i2c/vd55g0.c
+@@ -0,0 +1,697 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal driver for the ST VD55G0 global shutter IR sensor
++ * (Surface Laptop 7 Windows Hello camera, ACPI MSHW0472).
++ *
++ * Boot / mode sequence replayed from the Windows Qualcomm CHI sensor module
++ * (com.surface.sensormodule.aux_vd55g0_MSHW0472.bin). Register map is close
++ * to the VD56G3 one, with the system FSM at 0x2c and a firmware patch.
++ *
++ * Single mode: 644x604 Y10, 1 CSI-2 lane @ 756 Mbps, 60 fps.
++ *
++ * The sensor needs a 552-byte firmware patch that is not redistributable:
++ * extract it from the Windows driver store with the sl7-ir-firmware tool
++ * into /lib/firmware/st/vd55g0_mshw0472_patch.bin.
++ */
++
++#define VD55G0_FW_PATCH		"st/vd55g0_mshw0472_patch.bin"
++#define VD55G0_FW_PATCH_SIZE	552
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#include "vd55g0_tables.h"
++
++#define VD55G0_REG_MODEL_ID		CCI_REG32_LE(0x0000)
++#define VD55G0_MODEL_ID			0x53354730	/* "0G5S" */
++#define VD55G0_REG_STATUS_20		CCI_REG8(0x0020)
++#define VD55G0_REG_SYSTEM_FSM		CCI_REG8(0x002c)
++#define VD55G0_FSM_READY_TO_BOOT	0x01
++#define VD55G0_FSM_SW_STBY		0x02
++#define VD55G0_FSM_STREAMING		0x03
++#define VD55G0_REG_FWPATCH_START	0x2000
++#define VD55G0_REG_BOOT			CCI_REG8(0x0200)
++#define VD55G0_BOOT_BOOT		0x01
++#define VD55G0_BOOT_PATCH_SETUP		0x02
++#define VD55G0_REG_STBY			CCI_REG8(0x0201)
++#define VD55G0_REG_STREAMING		CCI_REG8(0x0202)
++#define VD55G0_REG_EXT_CLOCK		CCI_REG32_LE(0x0220)
++#define VD55G0_REG_MIPI_DATA_RATE	CCI_REG32_LE(0x0224)
++#define VD55G0_REG_ORIENTATION		CCI_REG8(0x0302)
++#define VD55G0_REG_PATGEN_CTRL		CCI_REG16_LE(0x0400)
++#define VD55G0_REG_GROUP_HOLD		CCI_REG8(0x0448)
++#define VD55G0_REG_EXP_MODE		CCI_REG8(0x044c)
++#define VD55G0_EXP_MODE_MANUAL		0x02
++#define VD55G0_REG_ANALOG_GAIN		CCI_REG8(0x044d)
++#define VD55G0_REG_COARSE_EXPOSURE	CCI_REG16_LE(0x044e)
++#define VD55G0_REG_DIGITAL_GAIN		CCI_REG16_LE(0x0450)
++#define VD55G0_REG_FRAME_LENGTH		CCI_REG16_LE(0x0458)
++
++#define VD55G0_WIDTH			644
++#define VD55G0_HEIGHT			604
++#define VD55G0_LINE_LENGTH		1200
++#define VD55G0_FRAME_LENGTH_DEF		1750
++#define VD55G0_FRAME_LENGTH_MAX		0xffff
++#define VD55G0_VBLANK_MIN		110
++#define VD55G0_EXPOSURE_MARGIN		75
++#define VD55G0_EXPOSURE_MIN		5
++#define VD55G0_EXPOSURE_DEF		100	/* Windows default */
++#define VD55G0_AGAIN_MAX		0x1c
++#define VD55G0_DGAIN_DEF		0x100
++#define VD55G0_PIXEL_RATE \
++	(VD55G0_LINE_LENGTH * VD55G0_FRAME_LENGTH_DEF * 60ULL)
++#define VD55G0_LINK_FREQ_DEF		378000000ULL
++#define VD55G0_MBUS_CODE		MEDIA_BUS_FMT_Y10_1X10
++
++#define VD55G0_POLL_US			2000
++#define VD55G0_TIMEOUT_US		(500 * USEC_PER_MSEC)
++
++static const char *const vd55g0_supply_name[] = {
++	"vcore",
++	"vddio",
++	"vana",
++};
++
++static const char *const vd55g0_tp_menu[] = {
++	"Disabled",
++	"Solid",		/* 0x0001 */
++	"Color Bars",		/* 0x0081 */
++	"Gradient",		/* 0x0101 */
++};
++
++static const u16 vd55g0_tp_val[] = { 0x0000, 0x0001, 0x0081, 0x0101 };
++
++struct vd55g0 {
++	struct device *dev;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct regmap *regmap;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(vd55g0_supply_name)];
++	struct gpio_desc *reset_gpio;
++	struct clk *xclk;
++	u32 xclk_freq;
++	const u8 *fw_patch;
++	u64 link_freq;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *link_freq_ctrl;
++	struct v4l2_ctrl *vblank_ctrl;
++	struct v4l2_ctrl *exposure_ctrl;
++};
++
++static inline struct vd55g0 *to_vd55g0(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct vd55g0, sd);
++}
++
++static int vd55g0_poll_reg(struct vd55g0 *sensor, u32 reg, u8 poll_val,
++			   int *err)
++{
++	unsigned int val = 0;
++	int ret;
++
++	if (err && *err)
++		return *err;
++
++	ret = regmap_read_poll_timeout(sensor->regmap, CCI_REG_ADDR(reg), val,
++				       val == poll_val, VD55G0_POLL_US,
++				       VD55G0_TIMEOUT_US);
++	if (ret)
++		dev_err(sensor->dev, "poll reg 0x%04x == 0x%x failed (%d, last 0x%x)\n",
++			(unsigned int)CCI_REG_ADDR(reg), poll_val, ret, val);
++	if (ret && err)
++		*err = ret;
++
++	return ret;
++}
++
++static int vd55g0_wait_state(struct vd55g0 *sensor, u8 state, int *err)
++{
++	return vd55g0_poll_reg(sensor, VD55G0_REG_SYSTEM_FSM, state, err);
++}
++
++static int vd55g0_boot(struct vd55g0 *sensor)
++{
++	u64 id = 0;
++	int ret;
++
++	ret = vd55g0_wait_state(sensor, VD55G0_FSM_READY_TO_BOOT, NULL);
++	if (ret)
++		return ret;
++
++	cci_read(sensor->regmap, VD55G0_REG_MODEL_ID, &id, &ret);
++	if (ret)
++		return ret;
++	if (id != VD55G0_MODEL_ID) {
++		dev_err(sensor->dev, "unexpected model id 0x%llx\n", id);
++		return -ENODEV;
++	}
++
++	ret = regmap_bulk_write(sensor->regmap, VD55G0_REG_FWPATCH_START,
++				sensor->fw_patch, VD55G0_FW_PATCH_SIZE);
++	if (ret) {
++		dev_err(sensor->dev, "patch upload failed %d\n", ret);
++		return ret;
++	}
++
++	vd55g0_wait_state(sensor, VD55G0_FSM_READY_TO_BOOT, &ret);
++	cci_write(sensor->regmap, VD55G0_REG_BOOT, VD55G0_BOOT_PATCH_SETUP, &ret);
++	vd55g0_poll_reg(sensor, VD55G0_REG_BOOT, 0, &ret);
++	cci_write(sensor->regmap, VD55G0_REG_BOOT, VD55G0_BOOT_BOOT, &ret);
++	vd55g0_poll_reg(sensor, VD55G0_REG_BOOT, 0, &ret);
++	vd55g0_wait_state(sensor, VD55G0_FSM_SW_STBY, &ret);
++	if (ret)
++		return ret;
++
++	/* The firmware derives its PLLs from these two */
++	cci_write(sensor->regmap, VD55G0_REG_EXT_CLOCK, sensor->xclk_freq, &ret);
++	cci_write(sensor->regmap, VD55G0_REG_MIPI_DATA_RATE,
++		  sensor->link_freq * 2, &ret);
++
++	return ret;
++}
++
++static int vd55g0_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct vd55g0 *sensor = to_vd55g0(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(sensor->supplies),
++				    sensor->supplies);
++	if (ret) {
++		dev_err(dev, "failed to enable regulators %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(sensor->xclk);
++	if (ret) {
++		dev_err(dev, "failed to enable clock %d\n", ret);
++		goto disable_reg;
++	}
++
++	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
++	usleep_range(5000, 10000);
++
++	ret = vd55g0_boot(sensor);
++	if (ret) {
++		dev_err(dev, "sensor boot failed %d\n", ret);
++		goto disable_clk;
++	}
++
++	return 0;
++
++disable_clk:
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++	clk_disable_unprepare(sensor->xclk);
++disable_reg:
++	regulator_bulk_disable(ARRAY_SIZE(sensor->supplies), sensor->supplies);
++	return ret;
++}
++
++static int vd55g0_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct vd55g0 *sensor = to_vd55g0(sd);
++
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++	clk_disable_unprepare(sensor->xclk);
++	regulator_bulk_disable(ARRAY_SIZE(sensor->supplies), sensor->supplies);
++
++	return 0;
++}
++
++/* ---- controls ---- */
++
++static int vd55g0_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct vd55g0 *sensor = container_of(ctrl->handler, struct vd55g0,
++					     ctrl_handler);
++	int ret = 0;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		s64 max = VD55G0_HEIGHT + ctrl->val - VD55G0_EXPOSURE_MARGIN;
++
++		__v4l2_ctrl_modify_range(sensor->exposure_ctrl,
++					 VD55G0_EXPOSURE_MIN, max, 1,
++					 min_t(s64, VD55G0_EXPOSURE_DEF, max));
++	}
++
++	/* Only touch the hardware when powered */
++	if (!pm_runtime_get_if_in_use(sensor->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		cci_write(sensor->regmap, VD55G0_REG_COARSE_EXPOSURE,
++			  ctrl->val, &ret);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		cci_write(sensor->regmap, VD55G0_REG_ANALOG_GAIN,
++			  ctrl->val, &ret);
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		cci_write(sensor->regmap, VD55G0_REG_DIGITAL_GAIN,
++			  ctrl->val, &ret);
++		break;
++	case V4L2_CID_VBLANK:
++		cci_write(sensor->regmap, VD55G0_REG_FRAME_LENGTH,
++			  VD55G0_HEIGHT + ctrl->val, &ret);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		cci_write(sensor->regmap, VD55G0_REG_PATGEN_CTRL,
++			  vd55g0_tp_val[ctrl->val], &ret);
++		break;
++	default:
++		break;
++	}
++
++	pm_runtime_put_autosuspend(sensor->dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops vd55g0_ctrl_ops = {
++	.s_ctrl = vd55g0_s_ctrl,
++};
++
++static int vd55g0_init_ctrls(struct vd55g0 *sensor)
++{
++	const struct v4l2_ctrl_ops *ops = &vd55g0_ctrl_ops;
++	struct v4l2_ctrl_handler *hdl = &sensor->ctrl_handler;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl *ctrl;
++	int vblank_def = VD55G0_FRAME_LENGTH_DEF - VD55G0_HEIGHT;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 12);
++
++	sensor->link_freq_ctrl =
++		v4l2_ctrl_new_int_menu(hdl, ops, V4L2_CID_LINK_FREQ, 0, 0,
++				       &sensor->link_freq);
++	if (sensor->link_freq_ctrl)
++		sensor->link_freq_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	ctrl = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_PIXEL_RATE,
++				 VD55G0_PIXEL_RATE, VD55G0_PIXEL_RATE, 1,
++				 VD55G0_PIXEL_RATE);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	ctrl = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK,
++				 VD55G0_LINE_LENGTH - VD55G0_WIDTH,
++				 VD55G0_LINE_LENGTH - VD55G0_WIDTH, 1,
++				 VD55G0_LINE_LENGTH - VD55G0_WIDTH);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	sensor->vblank_ctrl =
++		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK, VD55G0_VBLANK_MIN,
++				  VD55G0_FRAME_LENGTH_MAX - VD55G0_HEIGHT, 1,
++				  vblank_def);
++
++	sensor->exposure_ctrl =
++		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE,
++				  VD55G0_EXPOSURE_MIN,
++				  VD55G0_FRAME_LENGTH_DEF - VD55G0_EXPOSURE_MARGIN,
++				  1, VD55G0_EXPOSURE_DEF);
++
++	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_ANALOGUE_GAIN, 0,
++			  VD55G0_AGAIN_MAX, 1, 0);
++	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_DIGITAL_GAIN, 0x100, 0x800, 1,
++			  VD55G0_DGAIN_DEF);
++
++	v4l2_ctrl_new_std_menu_items(hdl, ops, V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(vd55g0_tp_menu) - 1, 0, 0,
++				     vd55g0_tp_menu);
++
++	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
++	if (!ret)
++		v4l2_ctrl_new_fwnode_properties(hdl, ops, &props);
++
++	if (hdl->error) {
++		ret = hdl->error;
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++
++	sensor->sd.ctrl_handler = hdl;
++	return 0;
++}
++
++/* ---- pad / video ops ---- */
++
++static void vd55g0_fill_fmt(struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = VD55G0_MBUS_CODE;
++	fmt->width = VD55G0_WIDTH;
++	fmt->height = VD55G0_HEIGHT;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int vd55g0_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct vd55g0 *sensor = to_vd55g0(sd);
++	unsigned int i;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(sensor->dev);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(vd55g0_mode_regs) && !ret; i++)
++		ret = regmap_write(sensor->regmap, vd55g0_mode_regs[i].addr,
++				   vd55g0_mode_regs[i].val);
++	if (ret)
++		goto err_rpm_put;
++
++	ret = __v4l2_ctrl_handler_setup(&sensor->ctrl_handler);
++	if (ret)
++		goto err_rpm_put;
++
++	cci_write(sensor->regmap, VD55G0_REG_STBY, 1, &ret);
++	vd55g0_poll_reg(sensor, VD55G0_REG_STBY, 0, &ret);
++	vd55g0_wait_state(sensor, VD55G0_FSM_STREAMING, &ret);
++	if (ret)
++		goto err_rpm_put;
++
++	__v4l2_ctrl_grab(sensor->vblank_ctrl, true);
++	dev_info(sensor->dev, "streaming\n");
++	return 0;
++
++err_rpm_put:
++	dev_err(sensor->dev, "stream start failed %d\n", ret);
++	pm_runtime_put(sensor->dev);
++	return ret;
++}
++
++static int vd55g0_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct vd55g0 *sensor = to_vd55g0(sd);
++	int ret = 0;
++
++	cci_write(sensor->regmap, VD55G0_REG_STREAMING, 1, &ret);
++	vd55g0_poll_reg(sensor, VD55G0_REG_STREAMING, 0, &ret);
++	vd55g0_wait_state(sensor, VD55G0_FSM_SW_STBY, &ret);
++	if (ret)
++		dev_warn(sensor->dev, "can't stop stream %d\n", ret);
++
++	__v4l2_ctrl_grab(sensor->vblank_ctrl, false);
++	pm_runtime_put_autosuspend(sensor->dev);
++	return ret;
++}
++
++static int vd55g0_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++	code->code = VD55G0_MBUS_CODE;
++	return 0;
++}
++
++static int vd55g0_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || fse->code != VD55G0_MBUS_CODE)
++		return -EINVAL;
++	fse->min_width = fse->max_width = VD55G0_WIDTH;
++	fse->min_height = fse->max_height = VD55G0_HEIGHT;
++	return 0;
++}
++
++static int vd55g0_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	vd55g0_fill_fmt(&fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++	return 0;
++}
++
++static int vd55g0_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = VD55G0_WIDTH;
++		sel->r.height = VD55G0_HEIGHT;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int vd55g0_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_route routes[] = {
++		{ .flags = V4L2_SUBDEV_ROUTE_FL_ACTIVE }
++	};
++	struct v4l2_subdev_krouting routing = {
++		.num_routes = ARRAY_SIZE(routes),
++		.routes = routes,
++	};
++	int ret;
++
++	ret = v4l2_subdev_set_routing(sd, state, &routing);
++	if (ret)
++		return ret;
++
++	vd55g0_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops vd55g0_internal_ops = {
++	.init_state = vd55g0_init_state,
++};
++
++static const struct v4l2_subdev_pad_ops vd55g0_pad_ops = {
++	.enum_mbus_code = vd55g0_enum_mbus_code,
++	.enum_frame_size = vd55g0_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = vd55g0_set_fmt,
++	.get_selection = vd55g0_get_selection,
++	.enable_streams = vd55g0_enable_streams,
++	.disable_streams = vd55g0_disable_streams,
++};
++
++static const struct v4l2_subdev_video_ops vd55g0_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_ops vd55g0_subdev_ops = {
++	.video = &vd55g0_video_ops,
++	.pad = &vd55g0_pad_ops,
++};
++
++/* ---- probe ---- */
++
++static int vd55g0_parse_dt(struct vd55g0 *sensor)
++{
++	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
++	struct fwnode_handle *endpoint;
++	int ret;
++
++	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(sensor->dev),
++						   0, 0, 0);
++	if (!endpoint)
++		return dev_err_probe(sensor->dev, -EINVAL, "no endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &ep);
++	fwnode_handle_put(endpoint);
++	if (ret)
++		return dev_err_probe(sensor->dev, ret, "endpoint parse\n");
++
++	if (ep.bus.mipi_csi2.num_data_lanes != 1) {
++		ret = dev_err_probe(sensor->dev, -EINVAL,
++				    "only 1 data lane supported\n");
++		goto out;
++	}
++
++	sensor->link_freq = VD55G0_LINK_FREQ_DEF;
++	if (ep.nr_of_link_frequencies == 1)
++		sensor->link_freq = ep.link_frequencies[0];
++out:
++	v4l2_fwnode_endpoint_free(&ep);
++	return ret;
++}
++
++static int vd55g0_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct vd55g0 *sensor;
++	unsigned int i;
++	int ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++	sensor->dev = dev;
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &vd55g0_subdev_ops);
++	sensor->sd.internal_ops = &vd55g0_internal_ops;
++
++	ret = vd55g0_parse_dt(sensor);
++	if (ret)
++		return ret;
++
++	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(sensor->regmap))
++		return dev_err_probe(dev, PTR_ERR(sensor->regmap), "regmap\n");
++
++	for (i = 0; i < ARRAY_SIZE(vd55g0_supply_name); i++)
++		sensor->supplies[i].supply = vd55g0_supply_name[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(sensor->supplies),
++				      sensor->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "regulators\n");
++
++	sensor->xclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(sensor->xclk))
++		return dev_err_probe(dev, PTR_ERR(sensor->xclk), "xclk\n");
++	sensor->xclk_freq = clk_get_rate(sensor->xclk);
++
++	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio), "reset\n");
++
++	{
++		const struct firmware *fw;
++
++		ret = request_firmware(&fw, VD55G0_FW_PATCH, dev);
++		if (ret)
++			return dev_err_probe(dev, ret,
++				"missing %s: run sl7-ir-firmware to extract it from Windows\n",
++				VD55G0_FW_PATCH);
++		if (fw->size != VD55G0_FW_PATCH_SIZE) {
++			release_firmware(fw);
++			return dev_err_probe(dev, -EINVAL, "%s: bad size\n", VD55G0_FW_PATCH);
++		}
++		sensor->fw_patch = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
++		release_firmware(fw);
++		if (!sensor->fw_patch)
++			return -ENOMEM;
++	}
++
++	ret = vd55g0_power_on(dev);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "VD55G0 booted (xclk %u Hz, link %llu Hz)\n",
++		 sensor->xclk_freq, sensor->link_freq);
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_set_autosuspend_delay(dev, 4000);
++	pm_runtime_use_autosuspend(dev);
++
++	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto err_pm;
++
++	ret = vd55g0_init_ctrls(sensor);
++	if (ret)
++		goto err_entity;
++
++	sensor->sd.state_lock = sensor->ctrl_handler.lock;
++	ret = v4l2_subdev_init_finalize(&sensor->sd);
++	if (ret)
++		goto err_ctrls;
++
++	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
++	if (ret)
++		goto err_subdev;
++
++	pm_runtime_put_autosuspend(dev);
++	return 0;
++
++err_subdev:
++	v4l2_subdev_cleanup(&sensor->sd);
++err_ctrls:
++	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
++err_entity:
++	media_entity_cleanup(&sensor->sd.entity);
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	vd55g0_power_off(dev);
++	return ret;
++}
++
++static void vd55g0_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct vd55g0 *sensor = to_vd55g0(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	v4l2_ctrl_handler_free(&sensor->ctrl_handler);
++	media_entity_cleanup(&sd->entity);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		vd55g0_power_off(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++	pm_runtime_dont_use_autosuspend(&client->dev);
++}
++
++static const struct of_device_id vd55g0_dt_ids[] = {
++	{ .compatible = "st,vd55g0" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vd55g0_dt_ids);
++
++static const struct dev_pm_ops vd55g0_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++	SET_RUNTIME_PM_OPS(vd55g0_power_off, vd55g0_power_on, NULL)
++};
++
++static struct i2c_driver vd55g0_driver = {
++	.driver = {
++		.name = "vd55g0",
++		.of_match_table = vd55g0_dt_ids,
++		.pm = &vd55g0_pm_ops,
++	},
++	.probe = vd55g0_probe,
++	.remove = vd55g0_remove,
++};
++module_i2c_driver(vd55g0_driver);
++
++MODULE_DESCRIPTION("ST VD55G0 IR global shutter sensor (minimal)");
++MODULE_FIRMWARE(VD55G0_FW_PATCH);
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/vd55g0_tables.h b/drivers/media/i2c/vd55g0_tables.h
+new file mode 100644
+index 000000000..c426005e6
+--- /dev/null
++++ b/drivers/media/i2c/vd55g0_tables.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* VD55G0 mode registers (644x604 Y10, 1 lane, 756 Mbps), from the sensor init sequence */
++
++static const struct { u16 addr; u8 val; } vd55g0_mode_regs[] = {
++	{ 0x0300, 0xb0 },
++	{ 0x0301, 0x04 },
++	{ 0x0302, 0x00 },
++	{ 0x0303, 0x00 },
++	{ 0x0416, 0x40 },
++	{ 0x0458, 0xd6 },
++	{ 0x0459, 0x06 },
++	{ 0x044c, 0x02 },
++	{ 0x044e, 0x64 },
++	{ 0x044f, 0x00 },
++	{ 0x044d, 0x00 },
++	{ 0x0450, 0x00 },
++	{ 0x0451, 0x00 },
++	{ 0x0467, 0x01 },
++	{ 0x0468, 0x02 },
++	{ 0x0469, 0x01 },
++	{ 0x046a, 0x01 },
++	{ 0x046d, 0x00 },
++	{ 0x046e, 0x00 },
++	{ 0x0476, 0x00 },
++	{ 0x0477, 0x00 },
++	{ 0x0478, 0x00 },
++	{ 0x0479, 0x00 },
++	{ 0x045e, 0x00 },
++	{ 0x045f, 0x00 },
++	{ 0x0460, 0x83 },
++	{ 0x0461, 0x02 },
++	{ 0x0462, 0x00 },
++	{ 0x0463, 0x00 },
++	{ 0x0464, 0x5b },
++	{ 0x0465, 0x02 },
++	{ 0x045a, 0x00 },
++	{ 0x045b, 0x00 },
++	{ 0x045c, 0x5b },
++	{ 0x045d, 0x02 },
++};

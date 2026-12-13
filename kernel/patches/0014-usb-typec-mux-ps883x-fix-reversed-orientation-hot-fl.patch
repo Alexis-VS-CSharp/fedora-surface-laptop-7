@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Sun, 13 Dec 2026 19:56:39 +0100
+Subject: [PATCH 14/15] usb: typec: mux: ps883x: fix reversed orientation
+ hot-flip and re-prime retimer on resume
+
+Based on the fix from github.com/dwhinham/archiso-aarch64-sp11/issues/42
+(write conn_status 0/0/0 + 100 ms before a reversed configuration, ignore
+transient NONE), plus a system-sleep resume hook re-applying the cached
+configuration.
+---
+ drivers/usb/typec/mux/ps883x.c | 164 ++++++++++++++++++++++++++++-----
+ 1 file changed, 141 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/usb/typec/mux/ps883x.c b/drivers/usb/typec/mux/ps883x.c
+index 42be98e18..a83e72d4f 100644
+--- a/drivers/usb/typec/mux/ps883x.c
++++ b/drivers/usb/typec/mux/ps883x.c
+@@ -41,6 +41,15 @@
+ #define CONN_STATUS_2_TBT_UNIDIR_LSRX_ACT_LT	BIT(4)
+ #define CONN_STATUS_2_USB4_CONNECTED		BIT(7)
+ 
++/*
++ * After power-on, or when the plug orientation changes on a configured chip,
++ * the conn_status registers are first written as zero and the chip is given
++ * this long before the real configuration. Programming a reversed orientation
++ * straight away makes SuperSpeed link training fail ("Cannot enable" on the
++ * USB port) on Surface Pro 11.
++ */
++#define PS883X_PRIME_DELAY_MS			100
++
+ struct ps883x_retimer {
+ 	struct i2c_client *client;
+ 	struct gpio_desc *reset_gpio;
+@@ -62,6 +71,13 @@ struct ps883x_retimer {
+ 
+ 	enum typec_orientation orientation;
+ 	bool in_reset;
++
++	/* last configuration written to the chip, valid while connected */
++	bool cfg_valid;
++	int cfg[3];
++
++	/* last NORMAL/REVERSE orientation of the current connection */
++	enum typec_orientation last_orientation;
+ };
+ 
+ static int ps883x_enable_vregs(struct ps883x_retimer *retimer)
+@@ -141,12 +157,48 @@ static void ps883x_reset(struct ps883x_retimer *retimer)
+ 	gpiod_set_value(retimer->reset_gpio, 1);
+ 	ps883x_disable_vregs(retimer);
+ 	retimer->in_reset = true;
++	retimer->cfg_valid = false;
++	retimer->last_orientation = TYPEC_ORIENTATION_NONE;
++}
++
++static int ps883x_write_cfg(struct ps883x_retimer *retimer, int cfg0, int cfg1, int cfg2)
++{
++	struct device *dev = &retimer->client->dev;
++	int ret;
++
++	/* chip state is unknown until all three writes succeed */
++	retimer->cfg_valid = false;
++
++	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_0, cfg0);
++	if (ret) {
++		dev_err(dev, "failed to write conn_status_0: %d\n", ret);
++		return ret;
++	}
++
++	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_1, cfg1);
++	if (ret) {
++		dev_err(dev, "failed to write conn_status_1: %d\n", ret);
++		return ret;
++	}
++
++	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_2, cfg2);
++	if (ret) {
++		dev_err(dev, "failed to write conn_status_2: %d\n", ret);
++		return ret;
++	}
++
++	retimer->cfg_valid = cfg0 & CONN_STATUS_0_CONNECTION_PRESENT;
++	retimer->cfg[0] = cfg0;
++	retimer->cfg[1] = cfg1;
++	retimer->cfg[2] = cfg2;
++
++	return 0;
+ }
+ 
+ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
+ 			    int cfg1, int cfg2, bool reset)
+ {
+-	struct device *dev = &retimer->client->dev;
++	bool prime = false;
+ 	int ret;
+ 
+ 	if (reset) {
+@@ -154,6 +206,8 @@ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
+ 
+ 		return 0;
+ 	} else if (retimer->in_reset) {
++		prime = true;
++
+ 		ret = ps883x_enable_vregs(retimer);
+ 		if (ret)
+ 			return ret;
+@@ -164,27 +218,21 @@ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
+ 		msleep(60);
+ 
+ 		retimer->in_reset = false;
++	} else if (retimer->cfg_valid &&
++		   ((cfg0 ^ retimer->cfg[0]) & CONN_STATUS_0_ORIENTATION_REVERSED)) {
++		/* never flip the orientation in place on a live configuration */
++		prime = true;
+ 	}
+ 
+-	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_0, cfg0);
+-	if (ret) {
+-		dev_err(dev, "failed to write conn_status_0: %d\n", ret);
+-		return ret;
+-	}
+-
+-	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_1, cfg1);
+-	if (ret) {
+-		dev_err(dev, "failed to write conn_status_1: %d\n", ret);
+-		return ret;
+-	}
++	if (prime) {
++		ret = ps883x_write_cfg(retimer, 0, 0, 0);
++		if (ret)
++			return ret;
+ 
+-	ret = regmap_write(retimer->regmap, REG_USB_PORT_CONN_STATUS_2, cfg2);
+-	if (ret) {
+-		dev_err(dev, "failed to write conn_status_2: %d\n", ret);
+-		return ret;
++		msleep(PS883X_PRIME_DELAY_MS);
+ 	}
+ 
+-	return 0;
++	return ps883x_write_cfg(retimer, cfg0, cfg1, cfg2);
+ }
+ 
+ static int ps883x_set(struct ps883x_retimer *retimer, struct typec_retimer_state *state)
+@@ -195,8 +243,17 @@ static int ps883x_set(struct ps883x_retimer *retimer, struct typec_retimer_state
+ 	int cfg1 = 0x00;
+ 	int cfg2 = 0x00;
+ 	bool reset = false;
++	enum typec_orientation orientation = retimer->orientation;
++
++	/*
++	 * A transient NONE from UCSI (seen at boot, between the orientation and
++	 * mode notifications) must not turn a live link into "normal". A real
++	 * disconnect still sees NONE in retimer->orientation below (SAFE -> reset).
++	 */
++	if (orientation == TYPEC_ORIENTATION_NONE)
++		orientation = retimer->last_orientation;
+ 
+-	if (retimer->orientation == TYPEC_ORIENTATION_REVERSE)
++	if (orientation == TYPEC_ORIENTATION_REVERSE)
+ 		cfg0 |= CONN_STATUS_0_ORIENTATION_REVERSED;
+ 
+ 	if (state->alt) {
+@@ -279,7 +336,11 @@ static int ps883x_sw_set(struct typec_switch_dev *sw,
+ 	guard(mutex)(&retimer->lock);
+ 
+ 	if (retimer->orientation != orientation) {
++		int cfg0;
++
+ 		retimer->orientation = orientation;
++		if (orientation != TYPEC_ORIENTATION_NONE)
++			retimer->last_orientation = orientation;
+ 
+ 		/*
+ 		 * Orientation notifications usually come prior to mode switch
+@@ -289,11 +350,21 @@ static int ps883x_sw_set(struct typec_switch_dev *sw,
+ 		if (retimer->in_reset)
+ 			return 0;
+ 
+-		ret = regmap_assign_bits(retimer->regmap, REG_USB_PORT_CONN_STATUS_0,
+-					 CONN_STATUS_0_ORIENTATION_REVERSED,
+-					 orientation == TYPEC_ORIENTATION_REVERSE);
+-		if (ret)
+-			dev_err(&retimer->client->dev, "failed to set orientation: %d\n", ret);
++		/*
++		 * A transient NONE while powered must not touch the chip; a real
++		 * disconnect powers it off through ps883x_retimer_set(). With
++		 * nothing configured yet, the next ps883x_set() applies it.
++		 */
++		if (orientation == TYPEC_ORIENTATION_NONE || !retimer->cfg_valid)
++			return 0;
++
++		cfg0 = retimer->cfg[0] & ~CONN_STATUS_0_ORIENTATION_REVERSED;
++		if (orientation == TYPEC_ORIENTATION_REVERSE)
++			cfg0 |= CONN_STATUS_0_ORIENTATION_REVERSED;
++
++		if (cfg0 != retimer->cfg[0])
++			ret = ps883x_configure(retimer, cfg0, retimer->cfg[1],
++					       retimer->cfg[2], false);
+ 	}
+ 
+ 	return ret;
+@@ -500,6 +571,52 @@ static void ps883x_retimer_remove(struct i2c_client *client)
+ 	typec_switch_put(retimer->typec_switch);
+ }
+ 
++/*
++ * The chip's conn_status registers are not guaranteed to survive s2idle
++ * (rails may drop to retention). Nothing re-notifies the Type-C state on
++ * resume, so msm_dp link training through the LTTPR then fails, DPU commits
++ * time out and the compositor hangs. Re-prime the last configuration.
++ */
++static int ps883x_retimer_resume(struct device *dev)
++{
++	struct ps883x_retimer *retimer = dev_get_drvdata(dev);
++	unsigned int r[3] = { 0xff, 0xff, 0xff };
++	int c[3];
++	int i, ret = 0;
++
++	guard(mutex)(&retimer->lock);
++
++	if (retimer->in_reset || !retimer->cfg_valid)
++		return 0;
++
++	for (i = 0; i < 3; i++)
++		regmap_read(retimer->regmap, REG_USB_PORT_CONN_STATUS_0 + i, &r[i]);
++
++	dev_info(dev, "resume: chip %02x %02x %02x, cached %02x %02x %02x\n",
++		 r[0], r[1], r[2], retimer->cfg[0], retimer->cfg[1], retimer->cfg[2]);
++
++	/* DP needs a fresh LTTPR state; USB-only links are left alone if intact */
++	if (!(retimer->cfg[1] & CONN_STATUS_1_DP_CONNECTED) &&
++	    r[0] == retimer->cfg[0] && r[1] == retimer->cfg[1] &&
++	    r[2] == retimer->cfg[2])
++		return 0;
++
++	/* ps883x_write_cfg() overwrites the cache */
++	memcpy(c, retimer->cfg, sizeof(c));
++
++	ret = ps883x_write_cfg(retimer, 0, 0, 0);
++	if (!ret) {
++		msleep(PS883X_PRIME_DELAY_MS);
++		ret = ps883x_write_cfg(retimer, c[0], c[1], c[2]);
++	}
++	if (ret)
++		dev_err(dev, "resume: re-prime failed: %d\n", ret);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ps883x_retimer_pm_ops, NULL, ps883x_retimer_resume);
++
+ static const struct of_device_id ps883x_retimer_of_table[] = {
+ 	{ .compatible = "parade,ps8830" },
+ 	{ }
+@@ -510,6 +627,7 @@ static struct i2c_driver ps883x_retimer_driver = {
+ 	.driver = {
+ 		.name = "ps883x_retimer",
+ 		.of_match_table = ps883x_retimer_of_table,
++		.pm = pm_sleep_ptr(&ps883x_retimer_pm_ops),
+ 	},
+ 	.probe		= ps883x_retimer_probe,
+ 	.remove		= ps883x_retimer_remove,

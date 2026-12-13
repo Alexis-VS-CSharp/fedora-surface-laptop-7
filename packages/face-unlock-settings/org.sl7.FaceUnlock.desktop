@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Face Recognition
+Name[fr]=Reconnaissance faciale
+Comment=Unlock with your face using the infrared camera
+Comment[fr]=Déverrouiller avec votre visage grâce à la caméra infrarouge
+Keywords=face;howdy;unlock;login;camera;infrared;
+Keywords[fr]=visage;howdy;déverrouillage;connexion;caméra;infrarouge;reconnaissance;faciale;
+Exec=face-unlock-settings
+Icon=auth-face-symbolic
+Categories=GTK;GNOME;Settings;Security;
+StartupNotify=true
+DBusActivatable=false

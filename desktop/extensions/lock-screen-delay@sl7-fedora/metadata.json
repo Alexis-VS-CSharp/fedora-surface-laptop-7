@@ -1,0 +1,13 @@
+{
+  "uuid": "lock-screen-delay@sl7-fedora",
+  "name": "Lock Screen Delay",
+  "description": "Keeps the lock screen on and visible for a delay (5 min) before GNOME blanks it, and blanks immediately when suspending. Locking itself is unchanged.",
+  "shell-version": [
+    "51"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ],
+  "version": 4
+}

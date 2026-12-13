@@ -1,0 +1,133 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""sl7-firmware: copy the Surface Laptop 7 firmware from your own Windows
+installation (Microsoft/Qualcomm firmware cannot be redistributed).
+
+  sudo sl7-firmware [--windows MOUNTPOINT] [--no-initramfs]
+
+Copies, from the Windows driver store, the newest version of:
+  - ADSP firmware (audio, battery/charger, USB-C):  qcadsp8380.mbn, adsp_dtbs.elf, *.jsn
+  - CDSP firmware (compute):                        qccdsp8380.mbn, cdsp_dtbs.elf, cdspr.jsn
+  - GPU and video firmware:                         qcdxkmsuc8380.mbn, qcvss8380*.mbn, ...
+to /usr/lib/firmware/updates/qcom/x1e80100/microsoft[/Romulus], then extracts
+the IR camera firmware patch (sl7-ir-firmware) and the sensor configuration
+(sl7-sensors setup) when those tools are installed, and rebuilds the
+initramfs. Without --windows, the NTFS partitions are mounted read-only one
+after the other until a Windows installation is found.
+
+If Windows is encrypted with BitLocker, run copy-sl7-firmware.ps1 (in
+/usr/share/sl7-base) in Windows to copy the needed files to a USB stick, then
+use --windows with the stick's mount point.
+"""
+import argparse
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+STORE = "Windows/System32/DriverStore/FileRepository"
+DEST = "/usr/lib/firmware/updates/qcom/x1e80100/microsoft"
+FILES = [
+	# ADSP: only the Surface package (surfacepro_ext_adsp8380) has the right ones
+	("qcadsp8380.mbn", "surface"), ("adsp_dtbs.elf", "surface"), ("adspr.jsn", "surface"),
+	("adsps.jsn", "surface"), ("adspua.jsn", "surface"), ("battmgr.jsn", "surface"),
+	("qccdsp8380.mbn", None), ("cdsp_dtbs.elf", None), ("cdspr.jsn", None),
+	("qcdxkmsuc8380.mbn", None), ("qcdxkmsucpurwa.mbn", None),
+	("qcvss8380.mbn", None), ("qcvss8380_pa.mbn", None), ("qcav1e8380.mbn", None),
+]
+
+
+def find_windows(quiet=False):
+	with open("/proc/mounts") as f:
+		for line in f:
+			mnt = line.split()[1].replace("\\040", " ")
+			if os.path.isdir(os.path.join(mnt, STORE)):
+				return mnt, False
+	out = subprocess.run(["lsblk", "-rno", "PATH,FSTYPE"], capture_output=True, text=True).stdout
+	for line in out.splitlines():
+		path, _, fstype = line.partition(" ")
+		if fstype != "ntfs":
+			continue
+		mnt = tempfile.mkdtemp(prefix="sl7-win-")
+		if subprocess.run(["mount", "-t", "ntfs3", "-o", "ro", path, mnt],
+				capture_output=True).returncode == 0:
+			if os.path.isdir(os.path.join(mnt, STORE)):
+				return mnt, True
+			subprocess.run(["umount", mnt])
+		os.rmdir(mnt)
+	if quiet:
+		return None, False
+	sys.exit("No readable Windows installation found. If Windows is encrypted with BitLocker,\n"
+		"run /usr/share/sl7-base/copy-sl7-firmware.ps1 in Windows to copy the firmware to a\n"
+		"USB stick, then: sudo sl7-firmware --windows /run/media/$USER/<stick>")
+
+
+def newest(store, name, must):
+	hits = [p for p in glob.glob(os.path.join(store, "*", "*"))
+		if os.path.basename(p).lower() == name.lower()
+		and (must is None or os.path.basename(os.path.dirname(p)).lower().startswith(must))]
+	return max(hits, key=os.path.getmtime) if hits else None
+
+
+def start_dsps():
+	"""The DSPs failed to start earlier in this boot for lack of firmware: start them now."""
+	for rp in glob.glob("/sys/class/remoteproc/remoteproc*"):
+		try:
+			if open(rp + "/state").read().strip() == "offline":
+				open(rp + "/state", "w").write("start")
+		except OSError as e:
+			print("  %s: %s" % (os.path.basename(rp), e))
+
+
+def main():
+	ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	ap.add_argument("--windows", help="mount point of the Windows partition")
+	ap.add_argument("--no-initramfs", action="store_true", help="do not rebuild the initramfs")
+	ap.add_argument("--boot", action="store_true",
+		help="boot-time mode (sl7-firmware.service): quiet if Windows is absent, start the DSPs")
+	a = ap.parse_args()
+	if os.geteuid() != 0:
+		sys.exit("run as root: sudo sl7-firmware")
+	if a.windows:
+		mnt, mounted = a.windows, False
+	else:
+		mnt, mounted = find_windows(quiet=a.boot)
+		if mnt is None:
+			print("No readable Windows installation found (BitLocker?): see 'sl7-firmware --help'.")
+			sys.exit(0)
+	store = os.path.join(mnt, STORE)
+	missing = []
+	try:
+		for name, must in FILES:
+			src = newest(store, name, must)
+			if not src:
+				missing.append(name)
+				continue
+			for d in (DEST, os.path.join(DEST, "Romulus")):
+				os.makedirs(d, exist_ok=True)
+				shutil.copyfile(src, os.path.join(d, name))
+			print("  %-20s <- %s" % (name, os.path.relpath(src, store)))
+		if shutil.which("sl7-ir-firmware"):
+			subprocess.run(["sl7-ir-firmware", "--windows", mnt])
+		if shutil.which("sl7-sensors"):
+			subprocess.run(["sl7-sensors", "setup", mnt])
+	finally:
+		if mounted:
+			subprocess.run(["umount", mnt])
+			os.rmdir(mnt)
+	if a.boot:
+		start_dsps()
+	if missing:
+		print("WARNING: not found in Windows: " + ", ".join(missing))
+	live = "rd.live.image" in open("/proc/cmdline").read()
+	if not a.no_initramfs and not live:
+		print("Rebuilding the initramfs…")
+		subprocess.run(["dracut", "-f", "--regenerate-all"])
+	print("Done. Reboot to use the firmware (GPU acceleration, sound, battery, IR camera).")
+	sys.exit(1 if missing else 0)
+
+
+if __name__ == "__main__":
+	main()

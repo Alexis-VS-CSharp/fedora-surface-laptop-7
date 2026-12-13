@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# kernel-install plugin (sl7-base): the Snapdragon X1E display and power domains need
+# clk_ignore_unused and pd_ignore_unused, or the screen can go black during boot.
+# Adds them to each new kernel's boot entry and to /etc/kernel/cmdline if missing.
+[ "$1" = add ] || exit 0
+KVER=$2
+ARGS="clk_ignore_unused pd_ignore_unused"
+if [ -s /etc/kernel/cmdline ]; then
+	for a in $ARGS; do
+		grep -qw -- "$a" /etc/kernel/cmdline || sed -i "s/\$/ $a/" /etc/kernel/cmdline
+	done
+fi
+if command -v grubby >/dev/null && [ -e "/boot/vmlinuz-$KVER" ]; then
+	grubby --update-kernel="/boot/vmlinuz-$KVER" --args="$ARGS" >/dev/null 2>&1 || true
+fi
+exit 0

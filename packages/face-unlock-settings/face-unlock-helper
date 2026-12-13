@@ -1,0 +1,184 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Privileged helper of "Face Recognition" (face-unlock-settings).
+# Started through pkexec (action org.sl7.faceunlock.manage): acts only for the
+# calling user (PKEXEC_UID) and only accepts these precise operations.
+#
+#   face-unlock-helper models-save        < JSON (list of Howdy models)
+#   face-unlock-helper config-set KEY=VAL [KEY=VAL…]
+#   face-unlock-helper pam sudo|gdm on|off
+import json
+import os
+import pwd
+import re
+import sys
+import tempfile
+
+CONFIG = "/etc/howdy/config.ini"
+MODELS_DIR = "/etc/howdy/models"
+PAM_SUDO = "/etc/pam.d/sudo"
+PAM_GDM = "/etc/pam.d/gdm-password"
+
+SUDO_LINE = "auth       sufficient   pam_howdy.so\n"
+GDM_LINE = "auth        [success=1 default=ignore]  pam_howdy.so\n"
+GDM_ANCHOR = re.compile(r"^auth\s+substack\s+gdm-password-auth-substack\b")
+HOWDY_LINE = re.compile(r"^\s*auth\s+.*\bpam_howdy\.so\b")
+
+# key -> (section, type, min, max)
+CONFIG_KEYS = {
+	"core.disabled": ("core", bool, None, None),
+	"core.detection_notice": ("core", bool, None, None),
+	"video.certainty": ("video", float, 1.0, 6.0),
+	"video.timeout": ("video", int, 1, 20),
+	"video.vd55g0_exposure": ("video", int, 50, 1000),
+	"video.dark_threshold": ("video", float, 10.0, 100.0),
+}
+
+
+def die(msg, code=1):
+	print(msg, file=sys.stderr)
+	sys.exit(code)
+
+
+def caller():
+	uid = os.environ.get("PKEXEC_UID")
+	if uid is None:
+		die("must be run through pkexec")
+	return pwd.getpwuid(int(uid)).pw_name
+
+
+def write_atomic(path, text, mode=0o644):
+	d = os.path.dirname(path)
+	fd, tmp = tempfile.mkstemp(dir=d, prefix=".face-unlock-")
+	try:
+		with os.fdopen(fd, "w") as f:
+			f.write(text)
+		os.chmod(tmp, mode)
+		os.chown(tmp, 0, 0)
+		os.replace(tmp, path)
+	except BaseException:
+		os.unlink(tmp)
+		raise
+
+
+def backup_once(path):
+	bak = path + ".pre-face-settings"
+	if os.path.exists(path) and not os.path.exists(bak):
+		with open(path) as f:
+			write_atomic(bak, f.read())
+
+
+def models_save(user):
+	try:
+		models = json.load(sys.stdin)
+	except ValueError:
+		die("JSON invalide")
+	if not isinstance(models, list) or len(models) > 32:
+		die("invalid model list")
+	ids = set()
+	for m in models:
+		if not isinstance(m, dict) or set(m) != {"time", "label", "id", "data"}:
+			die("invalid model")
+		if not isinstance(m["id"], int) or m["id"] < 0 or m["id"] in ids:
+			die("id invalide")
+		ids.add(m["id"])
+		if not isinstance(m["time"], int):
+			die("date invalide")
+		if not isinstance(m["label"], str) or not 0 < len(m["label"]) <= 24 or "," in m["label"] \
+				or any(ord(c) < 32 for c in m["label"]):
+			die("nom invalide")
+		d = m["data"]
+		if not isinstance(d, list) or not 1 <= len(d) <= 10:
+			die("invalid data")
+		for enc in d:
+			if not isinstance(enc, list) or len(enc) != 128 \
+					or not all(isinstance(x, (int, float)) and abs(x) < 10 for x in enc):
+				die("encodage invalide")
+	path = os.path.join(MODELS_DIR, user + ".dat")
+	os.makedirs(MODELS_DIR, exist_ok=True)
+	if not models:
+		if os.path.exists(path):
+			os.remove(path)
+		return
+	write_atomic(path, json.dumps(models))
+
+
+def parse_value(key, raw):
+	section, typ, lo, hi = CONFIG_KEYS[key]
+	if typ is bool:
+		if raw not in ("true", "false"):
+			die("boolean expected for " + key)
+		return raw
+	try:
+		v = typ(raw)
+	except ValueError:
+		die("invalid value for " + key)
+	if not lo <= v <= hi:
+		die("%s hors limites (%s–%s)" % (key, lo, hi))
+	return str(round(v, 2)) if typ is float else str(v)
+
+
+def config_set(pairs):
+	changes = {}
+	for p in pairs:
+		k, sep, v = p.partition("=")
+		if not sep or k not in CONFIG_KEYS:
+			die("key not allowed: " + k)
+		changes[k] = parse_value(k, v)
+	with open(CONFIG) as f:
+		lines = f.readlines()
+	section = None
+	done = set()
+	for i, line in enumerate(lines):
+		s = re.match(r"^\[(\w+)\]", line)
+		if s:
+			section = s.group(1)
+			continue
+		m = re.match(r"^(\w+)(\s*=\s*)", line)
+		if m:
+			k = "%s.%s" % (section, m.group(1))
+			if k in changes:
+				lines[i] = m.group(1) + m.group(2) + changes[k] + "\n"
+				done.add(k)
+	for k in set(changes) - done:
+		sec, name = k.split(".")
+		idx = next(i for i, l in enumerate(lines) if l.strip() == "[%s]" % sec)
+		lines.insert(idx + 1, "%s = %s\n" % (name, changes[k]))
+	write_atomic(CONFIG, "".join(lines))
+
+
+def pam(target, state):
+	if state not in ("on", "off"):
+		die("on|off attendu")
+	path = {"sudo": PAM_SUDO, "gdm": PAM_GDM}.get(target) or die("cible inconnue")
+	with open(path) as f:
+		lines = f.readlines()
+	lines = [l for l in lines if not HOWDY_LINE.match(l)]
+	if state == "on":
+		if target == "sudo":
+			first = 1 if lines and lines[0].startswith("#%PAM") else 0
+			lines.insert(first, SUDO_LINE)
+		else:
+			idx = next((i for i, l in enumerate(lines) if GDM_ANCHOR.match(l)), None)
+			if idx is None:
+				die("ligne gdm-password-auth-substack introuvable dans " + path)
+			lines.insert(idx, GDM_LINE)
+	backup_once(path)
+	write_atomic(path, "".join(lines))
+
+
+def main():
+	user = caller()
+	args = sys.argv[1:]
+	if args[:1] == ["models-save"] and len(args) == 1:
+		models_save(user)
+	elif args[:1] == ["config-set"] and len(args) >= 2:
+		config_set(args[1:])
+	elif args[:1] == ["pam"] and len(args) == 3:
+		pam(args[1], args[2])
+	else:
+		die("usage: models-save | config-set KEY=VAL… | pam sudo|gdm on|off", 2)
+
+
+if __name__ == "__main__":
+	main()

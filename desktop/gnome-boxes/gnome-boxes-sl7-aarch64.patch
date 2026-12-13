@@ -1,0 +1,197 @@
+diff -ruN gnome-boxes-50.0.orig/src/installer-media.vala gnome-boxes-50.0/src/installer-media.vala
+--- gnome-boxes-50.0.orig/src/installer-media.vala	2026-03-14 10:46:46.000000000 +0100
++++ gnome-boxes-50.0/src/installer-media.vala	2026-11-11 01:11:26.371570570 +0100
+@@ -99,9 +99,17 @@
+         }
+     }
+ 
++    // SL7/aarch64: q35, SATA, ICH9 and PS/2 only exist on x86 guests.
++    public bool is_x86 {
++        get {
++            var arch = architecture;
++            return arch == null || arch == "x86_64" || arch == "i686" || arch == "i386";
++        }
++    }
++
+     public virtual bool prefers_q35 {
+         get {
+-            if (os == null)
++            if (os == null || !is_x86)
+                 return false;
+ 
+             var device = find_device_by_prop (supported_devices, DEVICE_PROP_NAME, "qemu-x86-q35");
+@@ -229,7 +237,10 @@
+         disk.set_target_dev (device_name);
+         if (iso_path != null)
+             disk.set_source (iso_path);
+-        disk.set_target_bus (prefers_q35? DomainDiskBus.SATA : DomainDiskBus.IDE);
++        if (!is_x86)
++            disk.set_target_bus (DomainDiskBus.SCSI); // ARM "virt": no IDE/SATA, libvirt adds virtio-scsi
++        else
++            disk.set_target_bus (prefers_q35? DomainDiskBus.SATA : DomainDiskBus.IDE);
+         if (type == DomainDiskType.FILE && mandatory)
+             disk.set_startup_policy (DomainDiskStartupPolicy.MANDATORY);
+ 
+diff -ruN gnome-boxes-50.0.orig/src/libvirt-machine.vala gnome-boxes-50.0/src/libvirt-machine.vala
+--- gnome-boxes-50.0.orig/src/libvirt-machine.vala	2026-03-14 10:46:46.000000000 +0100
++++ gnome-boxes-50.0/src/libvirt-machine.vala	2026-11-11 00:58:04.524037324 +0100
+@@ -49,7 +49,9 @@
+     }
+ 
+     public override bool suspend_at_exit { get { return connection == App.app.default_connection && !run_in_bg; } }
+-    public override bool can_save { get { return !saving && state != MachineState.SAVED && !importing; } }
++    // SL7/aarch64: restoring a saved (managedsave) state leaves the guest frozen on a black
++    // screen on ARM KVM, so never save state (this also disables the 60 s autosave).
++    public override bool can_save { get { return false; } }
+     public override bool can_restart { get { return state == MachineState.RUNNING || state == MachineState.SAVED; } }
+     public override bool can_clone { get { return !importing; } }
+     protected override bool should_autosave {
+@@ -91,6 +93,10 @@
+         }
+ 
+         set {
++            // SL7/aarch64: rewriting the config when nothing changes fails on the ARM "virt"
++            // machine (Invalid PCI address ... slot must be >= 1); skip the no-op case.
++            if (value == _acceleration_3d)
++                return;
+             _acceleration_3d = value;
+ 
+             GLib.List<GVirConfig.DomainDevice> devices = null;
+@@ -412,10 +418,8 @@
+     }
+ 
+     public async void suspend () throws GLib.Error {
+-        if (save_on_quit)
+-            yield save ();
+-        else
+-            domain.suspend ();
++        // SL7/aarch64: pause in RAM instead of saving to disk (see can_save).
++        domain.suspend ();
+     }
+ 
+     private void cancel_vm_creation () {
+diff -ruN gnome-boxes-50.0.orig/src/vm-configurator.vala gnome-boxes-50.0/src/vm-configurator.vala
+--- gnome-boxes-50.0.orig/src/vm-configurator.vala	2026-03-14 10:46:46.000000000 +0100
++++ gnome-boxes-50.0/src/vm-configurator.vala	2026-11-11 01:11:56.878148033 +0100
+@@ -69,12 +69,14 @@
+         DomainTimer timer = new DomainTimerRtc ();
+         timer.set_tick_policy (DomainTimerTickPolicy.CATCHUP);
+         clock.add_timer (timer);
+-        timer = new DomainTimerPit ();
+-        timer.set_tick_policy (DomainTimerTickPolicy.DELAY);
+-        clock.add_timer (timer);
+-        timer = new DomainTimerHpet ();
+-        timer.set_present (false);
+-        clock.add_timer (timer);
++        if (install_media.is_x86) {
++            timer = new DomainTimerPit ();
++            timer.set_tick_policy (DomainTimerTickPolicy.DELAY);
++            clock.add_timer (timer);
++            timer = new DomainTimerHpet ();
++            timer.set_present (false);
++            clock.add_timer (timer);
++        }
+         domain.set_clock (clock);
+ 
+         set_target_media_config (domain, target_path, install_media);
+@@ -98,11 +100,13 @@
+         domain.set_lifecycle (DomainLifecycleEvent.ON_REBOOT, DomainLifecycleAction.DESTROY);
+         domain.set_lifecycle (DomainLifecycleEvent.ON_CRASH, DomainLifecycleAction.DESTROY);
+ 
+-        var pm = new DomainPowerManagement ();
+-        // Disable S3 and S4 states for now due to many issues with it currently in qemu/libvirt
+-        pm.set_mem_suspend_enabled (false);
+-        pm.set_disk_suspend_enabled (false);
+-        domain.set_power_management (pm);
++        if (install_media.is_x86) { // SL7/aarch64: libvirt rejects ACPI S3/S4 settings on ARM
++            var pm = new DomainPowerManagement ();
++            // Disable S3 and S4 states for now due to many issues with it currently in qemu/libvirt
++            pm.set_mem_suspend_enabled (false);
++            pm.set_disk_suspend_enabled (false);
++            domain.set_power_management (pm);
++        }
+         var console = new DomainConsole ();
+         console.set_source (new DomainChardevSourcePty ());
+         domain.add_device (console);
+@@ -224,11 +228,22 @@
+         if (topology == null)
+             return;
+ 
+-        domain.vcpu = topology.get_sockets () * topology.get_cores () * topology.get_threads ();
++        // SL7: giving the guest every host CPU (12 here) starves the host; use half, 2..8.
++        var host_cpus = topology.get_sockets () * topology.get_cores () * topology.get_threads ();
++        uint64 n = host_cpus / 2;
++        if (n < 2) n = 2;
++        if (n > 8) n = 8;
++        if (n > host_cpus) n = host_cpus;
++        domain.vcpu = n;
++
++        var guest_topology = new CapabilitiesCpuTopology ();
++        guest_topology.set_sockets (1);
++        guest_topology.set_cores (n);
++        guest_topology.set_threads (1);
+ 
+         var cpu = new DomainCpu ();
+         cpu.set_mode (virt_type == DomainVirtType.QEMU ? DomainCpuMode.HOST_MODEL : DomainCpuMode.HOST_PASSTHROUGH);
+-        cpu.set_topology (topology);
++        cpu.set_topology (guest_topology);
+ 
+         domain.set_cpu (cpu);
+     }
+@@ -393,8 +408,9 @@
+         os.set_arch (old_os.get_arch ());
+         os.set_machine (old_os.get_machine ());
+ 
++        // SL7/aarch64: an ARM guest cannot boot without its UEFI firmware, keep it unconditionally.
+         if (old_os.get_firmware () == GVirConfig.DomainOsFirmware.EFI) {
+-            if (App.app.supports_uefi_installs ())
++            if (App.app.supports_uefi_installs () || old_os.get_arch () == "aarch64")
+                 os.set_firmware (GVirConfig.DomainOsFirmware.EFI);
+         }
+ 
+@@ -407,8 +423,10 @@
+         os.set_arch (guest_caps.get_arch ().get_name ());
+         if (install_media.prefers_q35)
+             os.set_machine ("q35");
++        else if (!install_media.is_x86)
++            os.set_machine ("virt");
+ 
+-        if (install_media.requires_efi) {
++        if (install_media.requires_efi || !install_media.is_x86) {
+             os.set_firmware (DomainOsFirmware.EFI);
+             os.enable_firmware_feature ("secure-boot", false);
+         }
+@@ -473,7 +491,7 @@
+ 
+     private static void set_tablet_config (Domain domain, InstallerMedia install_media) {
+         var device = find_device_by_prop (install_media.supported_devices, DEVICE_PROP_NAME, "tablet");
+-        if (device == null)
++        if (device == null && install_media.is_x86)
+             return;
+ 
+         var input = new DomainInput ();
+@@ -484,17 +502,20 @@
+     }
+ 
+     private static void set_mouse_config (Domain domain, InstallerMedia install_media) {
+-        set_input_config (domain, DomainInputDeviceType.MOUSE);
++        if (!install_media.is_x86)
++            return; // the USB tablet is the pointer on ARM
++        set_input_config (domain, DomainInputDeviceType.MOUSE, DomainInputBus.PS2);
+     }
+ 
+     private static void set_keyboard_config (Domain domain, InstallerMedia install_media) {
+-        set_input_config (domain, DomainInputDeviceType.KEYBOARD);
++        set_input_config (domain, DomainInputDeviceType.KEYBOARD,
++                          install_media.is_x86 ? DomainInputBus.PS2 : DomainInputBus.USB);
+     }
+ 
+-    private static void set_input_config (Domain domain, DomainInputDeviceType device_type) {
++    private static void set_input_config (Domain domain, DomainInputDeviceType device_type, DomainInputBus bus) {
+         var input = new DomainInput ();
+         input.set_device_type (device_type);
+-        input.set_bus (DomainInputBus.PS2);
++        input.set_bus (bus);
+ 
+         domain.add_device (input);
+     }

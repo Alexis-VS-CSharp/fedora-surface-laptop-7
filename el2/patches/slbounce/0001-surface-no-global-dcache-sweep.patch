@@ -1,0 +1,56 @@
+From: SL7 Fedora contributors
+Subject: [PATCH] Surface: do not sweep the whole data cache at ExitBootServices
+
+On the Surface Laptop 7 (and Surface Pro 11/12) firmware the global
+clear_dcache_range() sweep over every boot/runtime memory region in
+sl_ExitBootServices() hangs the machine. Drop it, and only record the
+memory map from GetMemoryMap() when the call actually succeeded.
+
+Based on the fix described by franzelverbier/surface-pro-12-linux
+(EL2-KVM.md).
+---
+diff --git a/src/bounce_main.c b/src/bounce_main.c
+index 944db09..87dbbcd 100644
+--- a/src/bounce_main.c
++++ b/src/bounce_main.c
+@@ -82,10 +82,10 @@ EFI_STATUS sl_GetMemoryMap(UINTN *MemoryMapSize, EFI_MEMORY_DESCRIPTOR *MemoryMa
+ 	EFI_STATUS status = uefi_call_wrapper(real_GetMemoryMap, 5,
+ 			MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion);
+ 
+-	if (MemoryMapSize)
+-		LastMemoryMapSize = *MemoryMapSize;
+-	if (DescriptorSize)
+-		LastDescriptorSize = *DescriptorSize;
++	if (EFI_ERROR(status) || !MemoryMap || !MemoryMapSize || !DescriptorSize)
++		return status;
++	LastMemoryMapSize = *MemoryMapSize;
++	LastDescriptorSize = *DescriptorSize;
+ 	LastMemoryMap = MemoryMap;
+ 
+ 	return status;
+@@ -114,24 +114,7 @@ EFI_STATUS sl_ExitBootServices(EFI_HANDLE ImageHandle, UINTN MapKey)
+ 	 * all the cache.
+ 	 */
+ 
+-	EFI_MEMORY_DESCRIPTOR *MemoryEntry;
+-	for (int i = 0; i < LastMemoryMapSize / LastDescriptorSize; ++i) {
+-		MemoryEntry = (EFI_MEMORY_DESCRIPTOR*)((UINT8*)LastMemoryMap + LastDescriptorSize * i);
+-		uint64_t start = MemoryEntry->PhysicalStart;
+-		uint64_t size  = MemoryEntry->NumberOfPages * 4096;
+-
+-		switch (MemoryEntry->Type) {
+-		case EfiLoaderCode:
+-		case EfiLoaderData:
+-		case EfiBootServicesCode:
+-		case EfiBootServicesData:
+-		case EfiRuntimeServicesCode:
+-		case EfiRuntimeServicesData:
+-		case EfiACPIReclaimMemory:
+-			clear_dcache_range(start, size);
+-			break;
+-		}
+-	}
++	/* Surface fix: global dcache sweep removed */
+ 
+ 	EFI_STATUS status = uefi_call_wrapper(real_ExitBootServices, 2, ImageHandle, MapKey);
+ 	if (EFI_ERROR(status))

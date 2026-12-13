@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Sun, 13 Dec 2026 19:56:39 +0100
+Subject: [PATCH 12/15] rtc: pm8xxx: add efi_offset module parameter (SL7, no
+ EFI variables in EL2)
+
+---
+ drivers/rtc/rtc-pm8xxx.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/rtc/rtc-pm8xxx.c b/drivers/rtc/rtc-pm8xxx.c
+index e624f848c..3ccd683bb 100644
+--- a/drivers/rtc/rtc-pm8xxx.c
++++ b/drivers/rtc/rtc-pm8xxx.c
+@@ -81,6 +81,11 @@ struct pm8xxx_rtc {
+ 	bool offset_dirty;
+ };
+ 
++static unsigned int efi_offset;
++module_param(efi_offset, uint, 0444);
++MODULE_PARM_DESC(efi_offset,
++		 "RTC offset (Unix seconds) to use when EFI variables are unavailable");
++
+ #ifdef CONFIG_EFI
+ 
+ MODULE_IMPORT_NS("EFIVAR");
+@@ -582,6 +587,21 @@ static int pm8xxx_rtc_probe_offset(struct pm8xxx_rtc *rtc_dd)
+ 		return 0;
+ 
+ 	if (!efivar_is_available()) {
++		/*
++		 * EFI variables may never become available, e.g. when Linux
++		 * runs at EL2 and the secure world refuses uefisecapp. Use a
++		 * user-supplied offset (read from RTCInfo at EL1) in that case
++		 * and keep the RTC read-only.
++		 */
++		if (efi_offset) {
++			dev_info(rtc_dd->dev,
++				 "efivars not available, using efi_offset=%u (read-only)\n",
++				 efi_offset);
++			rtc_dd->use_uefi = false;
++			rtc_dd->offset = efi_offset;
++			return 0;
++		}
++
+ 		if (IS_ENABLED(CONFIG_EFI))
+ 			return -EPROBE_DEFER;
+ 

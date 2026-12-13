@@ -1,0 +1,330 @@
+#!/usr/bin/python3 -I
+"""Automatic Surface keyboard backlight from the ambient light sensor.
+
+Reads LightLevel from net.hadess.SensorProxy (sl7-sensors) and drives the
+Surface keyboard backlight through its HID reports (consumer usage 0x7B
+"Keyboard Backlight Set Level"): output report 0xD5 sets the level, feature
+report 0xD6 reads it back.
+
+Writes only on transitions (dark <-> bright, screen off <-> on), so a manual
+change sticks until the light really changes.
+
+The keyboard's backlight key reaches the host as KEY_KBDILLUMTOGGLE/UP/DOWN;
+GNOME would hand it to UPower, which sees no keyboard backlight, so it is
+handled here: toggle cycles off -> STEP -> 2*STEP ... -> 12 -> off, up/down
+move by STEP.
+"""
+import fcntl
+import glob
+import os
+import struct
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+
+def env(name, default, cast):
+    try:
+        return cast(os.environ.get(name, default))
+    except ValueError:
+        return cast(default)
+
+
+LUX_ON = env("LUX_ON", 10, float)      # turn on below this
+LUX_OFF = env("LUX_OFF", 30, float)    # turn off above this
+LEVEL = env("LEVEL", 12, int)          # level when on (0..12)
+SETTLE_S = env("SETTLE_S", 5, int)     # a change must hold this long
+POLL_S = 2                             # screen state poll
+STEP = env("STEP", 4, int)             # level step for the backlight key
+MAX_LEVEL = 12
+
+EV_KEY = 1
+KEY_KBDILLUMTOGGLE, KEY_KBDILLUMDOWN, KEY_KBDILLUMUP = 228, 229, 230
+EVENT = struct.Struct("llHHi")         # struct input_event (64-bit)
+
+RDESC_MARK = bytes.fromhex("85d6097b")  # report 0xD6, usage 0x7B
+SP_NAME = "net.hadess.SensorProxy"
+SP_PATH = "/net/hadess/SensorProxy"
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def HIDIOCGFEATURE(n):
+    return (3 << 30) | (n << 16) | (ord("H") << 8) | 0x07
+
+
+def find_hid_device():
+    for d in sorted(glob.glob("/sys/bus/hid/devices/*")):
+        try:
+            with open(os.path.join(d, "report_descriptor"), "rb") as f:
+                if RDESC_MARK not in f.read():
+                    continue
+        except OSError:
+            continue
+        if glob.glob(os.path.join(d, "hidraw", "hidraw*")):
+            return os.path.realpath(d)
+    return None
+
+
+def find_hidraw():
+    d = find_hid_device()
+    if not d:
+        return None
+    nodes = glob.glob(os.path.join(d, "hidraw", "hidraw*"))
+    return "/dev/" + os.path.basename(nodes[0]) if nodes else None
+
+
+def find_key_event():
+    """evdev node of the same keyboard that has KEY_KBDILLUMTOGGLE."""
+    d = find_hid_device()
+    if not d:
+        return None
+    for ev in sorted(glob.glob("/sys/class/input/event*")):
+        dev = os.path.realpath(os.path.join(ev, "device"))
+        if not dev.startswith(d + "/"):
+            continue
+        try:
+            with open(os.path.join(ev, "device", "capabilities", "key")) as f:
+                words = f.read().split()
+        except OSError:
+            continue
+        bits = 0
+        for w in words:
+            bits = (bits << 64) | int(w, 16)
+        if bits >> KEY_KBDILLUMTOGGLE & 1:
+            return "/dev/input/" + os.path.basename(ev)
+    return None
+
+
+class Keyboard:
+    def __init__(self):
+        self.fd = None
+        self.path = None
+
+    def _open(self):
+        if self.fd is not None:
+            return True
+        self.path = find_hidraw()
+        if not self.path:
+            return False
+        try:
+            self.fd = os.open(self.path, os.O_RDWR)
+        except OSError as e:
+            log(f"open {self.path}: {e}")
+            return False
+        log(f"keyboard backlight on {self.path}")
+        return True
+
+    def _drop(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd = None
+
+    def get(self):
+        if not self._open():
+            return None
+        buf = bytearray([0xD6, 0])
+        try:
+            fcntl.ioctl(self.fd, HIDIOCGFEATURE(len(buf)), buf)
+        except OSError:
+            self._drop()     # device went away (suspend, re-enumeration)
+            return None
+        return buf[1]
+
+    def set(self, level):
+        for _ in (0, 1):     # one retry after reopening
+            if not self._open():
+                return False
+            try:
+                os.write(self.fd, bytes([0xD5, level]))
+                return True
+            except OSError:
+                self._drop()
+        return False
+
+
+def screen_on():
+    for bl in glob.glob("/sys/class/backlight/*"):
+        try:
+            with open(os.path.join(bl, "bl_power")) as f:
+                if int(f.read()) != 0:
+                    return False
+            with open(os.path.join(bl, "brightness")) as f:
+                if int(f.read()) == 0:
+                    return False
+        except (OSError, ValueError):
+            continue
+    return True
+
+
+class AutoLight:
+    def __init__(self):
+        self.kbd = Keyboard()
+        self.dark = None          # settled ambient state
+        self.pending = None       # candidate state + since
+        self.pending_since = 0.0
+        self.screen = screen_on()
+        self.applied = None       # last level we wrote
+        self.lux = None           # last reading
+
+    def want(self):
+        if not self.screen or not self.dark:
+            return 0
+        return LEVEL
+
+    def apply(self, why):
+        level = self.want()
+        if self.kbd.set(level):
+            self.applied = level
+            log(f"{why}: level {level}")
+
+    def on_lux(self, lux):
+        self.lux = lux
+        if lux < LUX_ON:
+            cand = True
+        elif lux > LUX_OFF:
+            cand = False
+        else:
+            self.pending = None   # inside the hysteresis band
+            return
+        if cand == self.dark:
+            self.pending = None
+            return
+        if self.dark is None:     # first reading: apply at once
+            self.dark = cand
+            self.apply(f"start, {lux:.1f} lux")
+            return
+        now = time.monotonic()
+        if self.pending != cand:
+            self.pending, self.pending_since = cand, now
+            return
+        if now - self.pending_since >= SETTLE_S:
+            self.dark, self.pending = cand, None
+            self.apply(f"{'dark' if cand else 'bright'}, {lux:.1f} lux")
+
+    def manual(self, code):
+        cur = self.kbd.get()
+        if cur is None:
+            cur = self.applied or 0
+        if code == KEY_KBDILLUMTOGGLE:
+            level = 0 if cur >= MAX_LEVEL else min(MAX_LEVEL,
+                                                   (cur // STEP + 1) * STEP)
+        elif code == KEY_KBDILLUMUP:
+            level = min(MAX_LEVEL, cur + STEP)
+        else:
+            level = max(0, cur - STEP)
+        if self.kbd.set(level):
+            self.applied = level
+            log(f"key: level {cur} -> {level}")
+
+    def tick(self):
+        if self.pending is not None and self.lux is not None:
+            self.on_lux(self.lux)    # readings only arrive on change
+        s = screen_on()
+        if s != self.screen:
+            self.screen = s
+            if self.dark is not None:
+                self.apply("screen " + ("on" if s else "off"))
+        return True
+
+
+def main():
+    if LUX_ON >= LUX_OFF:
+        log("LUX_ON must be below LUX_OFF")
+        return 1
+    al = AutoLight()
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    state = {"proxy": None}
+
+    def on_props(proxy, changed, invalidated):
+        lux = changed.lookup_value("LightLevel", None)
+        if lux is not None:
+            al.on_lux(lux.get_double())
+
+    def appeared(conn, name, owner):
+        p = Gio.DBusProxy.new_sync(conn, Gio.DBusProxyFlags.NONE, None,
+                                   SP_NAME, SP_PATH, SP_NAME, None)
+        try:
+            p.call_sync("ClaimLight", None, Gio.DBusCallFlags.NONE, 5000,
+                        None)
+        except GLib.Error as e:
+            log(f"ClaimLight failed: {e.message}")
+            return
+        p.connect("g-properties-changed", on_props)
+        state["proxy"] = p
+        lux = p.get_cached_property("LightLevel")
+        log(f"sensor proxy {owner} claimed")
+        if lux is not None:
+            al.on_lux(lux.get_double())
+
+    def vanished(conn, name):
+        if state["proxy"] is not None:
+            log("sensor proxy gone, waiting")
+        state["proxy"] = None
+
+    # Resume: the keyboard may come back with its own level; re-apply.
+    def on_sleep(conn, sender, path, iface, signal, params):
+        if not params.unpack()[0] and al.dark is not None:
+            GLib.timeout_add_seconds(3, lambda: al.apply("resume") and False)
+
+    bus.signal_subscribe("org.freedesktop.login1",
+                         "org.freedesktop.login1.Manager", "PrepareForSleep",
+                         "/org/freedesktop/login1", None,
+                         Gio.DBusSignalFlags.NONE, on_sleep)
+    Gio.bus_watch_name_on_connection(bus, SP_NAME,
+                                     Gio.BusNameWatcherFlags.NONE,
+                                     appeared, vanished)
+    keys = {"fd": None, "watch": 0}
+
+    def on_key_input(fd, cond):
+        try:
+            data = os.read(fd, EVENT.size * 64)
+        except OSError:
+            data = b""
+        if not data or cond & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            log("key device gone, waiting")
+            os.close(fd)
+            keys["fd"] = None
+            return False
+        for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, typ, code, value = EVENT.unpack_from(data, off)
+            if typ == EV_KEY and value in (1, 2) and code in (
+                    KEY_KBDILLUMTOGGLE, KEY_KBDILLUMUP, KEY_KBDILLUMDOWN):
+                if code == KEY_KBDILLUMTOGGLE and value == 2:
+                    continue   # no auto-repeat on toggle
+                al.manual(code)
+        return True
+
+    def open_keys():
+        if keys["fd"] is not None:
+            return True
+        path = find_key_event()
+        if not path:
+            return True
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            log(f"open {path}: {e}")
+            return True
+        keys["fd"] = fd
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, fd,
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP
+                              | GLib.IOCondition.ERR, on_key_input)
+        log(f"backlight key on {path}")
+        return True
+
+    open_keys()
+    GLib.timeout_add_seconds(POLL_S, lambda: al.tick() and open_keys())
+    log(f"surface-kbd-autolight: on < {LUX_ON} lux, off > {LUX_OFF} lux, "
+        f"level {LEVEL}")
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# kernel-install plugin: keeps the EL2 boot entries in step with installed kernel-sl7 kernels.
+# Does nothing unless "sl7-el2 enable" was run.
+COMMAND="$1"
+KVER="$2"
+[ -f /etc/sl7-el2/enabled ] || exit 0
+case "$COMMAND" in
+	add) /usr/bin/sl7-el2 add-kernel "$KVER" ;;
+	remove) /usr/bin/sl7-el2 remove-kernel "$KVER" ;;
+esac
+exit 0

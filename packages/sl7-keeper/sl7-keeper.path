@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch for rpm/dnf transactions (sl7-keeper)
+
+[Path]
+# written only by real transactions (queries open it read-only)
+PathChanged=/usr/lib/sysimage/rpm/rpmdb.sqlite
+PathChanged=/usr/lib/sysimage/rpm/rpmdb.sqlite-wal
+Unit=sl7-keeper.service
+
+[Install]
+WantedBy=multi-user.target

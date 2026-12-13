@@ -1,0 +1,63 @@
+diff -ruN gnome-boxes-50.0.sl7/src/installer-media.vala gnome-boxes-50.0/src/installer-media.vala
+--- gnome-boxes-50.0.sl7/src/installer-media.vala	2026-11-11 01:11:26.371570570 +0100
++++ gnome-boxes-50.0/src/installer-media.vala	2026-11-27 09:21:30.841609845 +0100
+@@ -377,7 +377,10 @@
+                 }
+             }
+         }
+-        domain.set_devices (devices);
++        // SL7/aarch64: the DomainDisk objects edit the domain XML in place, so no set_devices () here.
++        // set_devices () drops every device libvirt-gconfig has no class for (PCI/SCSI/virtio-serial
++        // controllers...), and on the ARM "virt" machine libvirt then rejects the whole config
++        // ("Invalid PCI address ... slot must be <= 0"), so the ISO was never ejected.
+     }
+ 
+     public void set_uefi_firmware (Domain domain, bool use_uefi) {
+diff -ruN gnome-boxes-50.0.sl7/src/vm-configurator.vala gnome-boxes-50.0/src/vm-configurator.vala
+--- gnome-boxes-50.0.sl7/src/vm-configurator.vala	2026-11-11 01:11:56.878148033 +0100
++++ gnome-boxes-50.0/src/vm-configurator.vala	2026-11-27 09:21:31.116600102 +0100
+@@ -446,8 +446,28 @@
+         var video = new DomainVideo ();
+         video.set_model (DomainVideoModel.QXL);
+ 
+-        if (install_media.supports_virtio_gpu) {
+-            video.set_model (DomainVideoModel.VIRTIO);
++        if (install_media.supports_virtio_gpu || !install_media.is_x86) {
++            // SL7: virtio-gpu boots at 1280x800 by default. Advertise the host monitor's size
++            // (in logical pixels) as the preferred EDID mode so the guest starts as large as
++            // possible; spice-vdagent then makes it follow the Boxes window.
++            int width = 1920, height = 1080;
++            var display = Gdk.Display.get_default ();
++            var monitor = (display != null)? display.get_primary_monitor () ?? display.get_monitor (0) : null;
++            if (monitor != null) {
++                var geometry = monitor.get_geometry ();
++                if (geometry.width >= 1024 && geometry.height >= 768) {
++                    width = geometry.width;
++                    height = geometry.height;
++                }
++            }
++
++            try {
++                video = new DomainVideo.from_xml ("<video><model type='virtio' heads='1' primary='yes'>" +
++                                                  "<resolution x='%d' y='%d'/></model></video>".printf (width, height));
++            } catch (GLib.Error error) {
++                warning ("Failed to set virtio-gpu resolution: %s", error.message);
++                video.set_model (DomainVideoModel.VIRTIO);
++            }
+         }
+ 
+         domain.add_device (video);
+diff -ruN gnome-boxes-50.0.sl7/src/vm-creator.vala gnome-boxes-50.0/src/vm-creator.vala
+--- gnome-boxes-50.0.sl7/src/vm-creator.vala	2026-03-14 10:46:46.000000000 +0100
++++ gnome-boxes-50.0/src/vm-creator.vala	2026-11-27 09:21:30.986604708 +0100
+@@ -211,7 +211,9 @@
+ 
+         try {
+             if (install_media.os_media != null && VMConfigurator.is_install_config (machine.domain_config))
+-                return (num_reboots == install_media.os_media.installer_reboots);
++                // SL7: ">=" so a missed or failed post-install step is retried on the next reboot
++                // instead of the VM booting the installer forever.
++                return (num_reboots >= install_media.os_media.installer_reboots);
+             else if (volume != null) {
+                 var info = volume.get_info ();
+ 

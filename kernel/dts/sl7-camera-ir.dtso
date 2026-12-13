@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Surface Laptop 7 13.8" (romulus13) - IR sensor (Windows Hello camera),
+ * ST VD55G0, driven by drivers/media/i2c/vd55g0.c.
+ *
+ * Applied after sl7-camera.dtso (which adds the OV02C10 webcam, CCI1 and
+ * CAMSS).
+ *
+ * Sources (Windows driver store):
+ *  - ACPI \_SB.CAMI = SMO55F0 / MSHW0472 = ST VD55G0;
+ *  - SCFG_AUX_MSHW0472.bin: 8-bit address 0x20 (= 0x10), ID reg 0x0000 = 0x3047;
+ *  - CAMI_RES_MSHW0472.bin: GPIO109 low -> L4M 1.8 V, L2M 1.2 V -> L6M 1.8 V
+ *    -> GPIO109 high;
+ *  - CAMP_RES_MSHW0475.bin: the platform sets up pins 101/102 (CCI0 i2c0)
+ *    as well as 235/236 (CCI1 i2c1, webcam);
+ *  - MCLK0 (gpio96): taken from cam_ir_default of the Surface Pro 12 (same
+ *    reset GPIO109).
+ * Connected to CAMSS port@0 (csiphy0). The PM8550 flash LED controller
+ * (led-controller@ee00) is not described here.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,x1e80100-camcc.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+&{/soc@0/rsc@17500000/regulators-8} {
+	vreg_l2m_1p2: ldo2 {
+		regulator-name = "vreg_l2m_1p2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+	};
+
+	vreg_l4m_1p8: ldo4 {
+		regulator-name = "vreg_l4m_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+	};
+
+	vreg_l6m_1p8: ldo6 {
+		regulator-name = "vreg_l6m_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+	};
+};
+
+&soc {
+	cci0: cci@ac15000 {
+		compatible = "qcom,x1e80100-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac15000 0 0x1000>;
+
+		interrupts = <GIC_SPI 460 IRQ_TYPE_EDGE_RISING>;
+
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK>;
+		clock-names = "camnoc_axi",
+			      "cpas_ahb",
+			      "cci";
+
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+
+		pinctrl-0 = <&cci0_default>;
+		pinctrl-1 = <&cci0_sleep>;
+		pinctrl-names = "default", "sleep";
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cci0_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@10 {
+				compatible = "st,vd55g0";
+				reg = <0x10>;
+
+				reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&cam_ir_default>;
+
+				clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+				assigned-clock-rates = <19200000>;
+
+				vcore-supply = <&vreg_l2m_1p2>;
+				vddio-supply = <&vreg_l4m_1p8>;
+				vana-supply = <&vreg_l6m_1p8>;
+
+				port {
+					vd55g0_ep: endpoint {
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <378000000>;
+						remote-endpoint = <&camss_csiphy0_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/* IR = CSIPHY0 (ACPI MPCS PBUF: csiphy0 IRQ 477 + csiphy4 IRQ 122; RGB on csiphy4) */
+&camss {
+	/*
+	 * csiphy0/1/2 enlarged from 0x1000 to 0x2000: the x1e80100 driver accesses
+	 * the common registers at base+0x1000, which oopses in csiphy_reset with the
+	 * original size (csiphy4 = 0x4000 in the dtsi, hence RGB works). Real stride = 0x2000.
+	 */
+	reg = <0 0x0acb7000 0 0x2000>, <0 0x0acb9000 0 0x2000>, <0 0x0acbb000 0 0x2000>,
+	      <0 0x0acc6000 0 0x1000>, <0 0x0acca000 0 0x1000>, <0 0x0acb6000 0 0x1000>,
+	      <0 0x0ace4000 0 0x2000>, <0 0x0ace6000 0 0x2000>, <0 0x0ace8000 0 0x2000>,
+	      <0 0x0acec000 0 0x4000>, <0 0x0acf6000 0 0x1000>, <0 0x0acf7000 0 0x1000>,
+	      <0 0x0acf8000 0 0x1000>, <0 0x0ac62000 0 0x4000>, <0 0x0ac71000 0 0x4000>,
+	      <0 0x0acc7000 0 0x2000>, <0 0x0accb000 0 0x2000>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			camss_csiphy0_ep: endpoint {
+				data-lanes = <0>;
+				clock-lanes = <7>;
+				remote-endpoint = <&vd55g0_ep>;
+			};
+		};
+	};
+};
+
+&tlmm {
+	cci0_default: cci0-default-state {
+		cci0-i2c0-default-pins {
+			pins = "gpio101", "gpio102";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	cci0_sleep: cci0-sleep-state {
+		cci0-i2c0-sleep-pins {
+			pins = "gpio101", "gpio102";
+			function = "cci_i2c";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+
+	cam_ir_default: cam-ir-default-state {
+		mclk-pins {
+			pins = "gpio96";
+			function = "cam_mclk";
+			drive-strength = <16>;
+			bias-disable;
+		};
+
+		reset-n-pins {
+			pins = "gpio109";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};

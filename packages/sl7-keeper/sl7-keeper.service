@@ -1,0 +1,16 @@
+[Unit]
+Description=Re-apply the SL7 patches after a Fedora update
+After=network-online.target
+Wants=network-online.target
+# during an offline update, wait for the next normal boot
+ConditionPathExists=!/system-update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/sl7-keeper
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+
+[Install]
+WantedBy=multi-user.target

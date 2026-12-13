@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0
+"""Extract the ST VD55G0 firmware patch of the Surface Laptop 7 IR camera
+from the user's own Windows installation (not redistributable).
+
+The patch is stored as byte-by-byte register writes (0x2000 + n) inside the
+Qualcomm Chromatix sensor module com.surface.sensormodule.aux_vd55g0_MSHW0472.bin
+shipped in the Windows DriverStore.
+
+usage: sl7-ir-firmware [--windows MOUNTPOINT | --blob FILE] [--out FILE]
+Without --windows/--blob, already mounted NTFS partitions are searched, then
+the NTFS partitions are mounted read-only one by one (root needed).
+"""
+import argparse
+import glob
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+BLOB = "com.surface.sensormodule.aux_vd55g0_MSHW0472.bin"
+OUT = "/lib/firmware/st/vd55g0_mshw0472_patch.bin"
+PATCH_BASE, PATCH_LEN = 0x2000, 552
+
+
+def extract(data):
+	base = struct.unpack_from("<I", data, 0xB8)[0]
+	u = lambda o: struct.unpack_from("<I", data, base + o)[0]
+	schema, o = {}, 0xCC
+	while o + 0x38 <= base:
+		sid = struct.unpack_from("<I", data, o)[0]
+		name = data[o + 4:o + 0x24].split(b"\0")[0].decode(errors="replace")
+		if not name:
+			break
+		off, size = struct.unpack_from("<II", data, o + 0x30)
+		schema[sid] = (name, off, size)
+		o += 0x38
+
+	def value(sid):
+		_, off, size = schema[sid]
+		return int.from_bytes(data[base + off:base + off + size], "little") if size else 0
+
+	patch = {}
+	for name, off, size in schema.values():
+		if name != "regSetting":
+			continue
+		o = off + 4
+		for _ in range(size // 40):
+			_, addr, cnt, idb = (u(o + 4 * j) for j in range(4))
+			if PATCH_BASE <= addr < PATCH_BASE + PATCH_LEN and cnt == 1 and addr not in patch:
+				patch[addr] = value(idb) & 0xFF
+			o += 40
+		if len(patch) == PATCH_LEN:
+			break
+	if sorted(patch) != list(range(PATCH_BASE, PATCH_BASE + PATCH_LEN)):
+		sys.exit("firmware patch not found or incomplete in %s (%d bytes)" % (BLOB, len(patch)))
+	return bytes(patch[a] for a in range(PATCH_BASE, PATCH_BASE + PATCH_LEN))
+
+
+def find_in(root):
+	hits = glob.glob(os.path.join(root, "Windows/System32/DriverStore/FileRepository/*", BLOB))
+	return sorted(hits, key=os.path.getmtime)[-1] if hits else None
+
+
+def search():
+	with open("/proc/mounts") as f:
+		for line in f:
+			dev, mnt, fstype = line.split()[:3]
+			if fstype in ("ntfs", "ntfs3", "fuseblk"):
+				p = find_in(mnt.replace("\\040", " "))
+				if p:
+					return p, None
+	if os.geteuid() != 0:
+		sys.exit("Windows partition not mounted: mount it or run as root")
+	out = subprocess.run(["lsblk", "-rno", "PATH,FSTYPE"], capture_output=True, text=True).stdout
+	for line in out.splitlines():
+		path, _, fstype = line.partition(" ")
+		if fstype != "ntfs":
+			continue
+		mnt = tempfile.mkdtemp(prefix="sl7-win-")
+		if subprocess.run(["mount", "-t", "ntfs3", "-o", "ro", path, mnt], capture_output=True).returncode:
+			os.rmdir(mnt)
+			continue
+		p = find_in(mnt)
+		if p:
+			return p, mnt
+		subprocess.run(["umount", mnt])
+		os.rmdir(mnt)
+	sys.exit("%s not found on any NTFS partition (is Windows still installed?)" % BLOB)
+
+
+def main():
+	ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+	ap.add_argument("--windows", help="mount point of the Windows partition")
+	ap.add_argument("--blob", help="path to " + BLOB)
+	ap.add_argument("--out", default=OUT)
+	a = ap.parse_args()
+	mnt = None
+	if a.blob:
+		src = a.blob
+	elif a.windows:
+		src = find_in(a.windows) or sys.exit("%s not found under %s" % (BLOB, a.windows))
+	else:
+		src, mnt = search()
+	try:
+		with open(src, "rb") as f:
+			patch = extract(f.read())
+	finally:
+		if mnt:
+			subprocess.run(["umount", mnt])
+			os.rmdir(mnt)
+	os.makedirs(os.path.dirname(a.out), exist_ok=True)
+	with open(a.out, "wb") as f:
+		f.write(patch)
+	print("%s: %d bytes from %s" % (a.out, len(patch), src))
+
+
+if __name__ == "__main__":
+	main()

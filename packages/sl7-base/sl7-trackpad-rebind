@@ -1,0 +1,29 @@
+#!/bin/bash
+# SL7: rebind spi_hid devices after resume ONLY if they failed to re-enumerate.
+# (The old unconditional unbind/bind froze the session ~5 s at every resume:
+#  user.slice stays frozen until system-sleep hooks finish.)
+DRV=/sys/bus/spi/drivers/spi_hid
+STATE=/run/sl7-spi-hid.pre
+[ -d "$DRV" ] || exit 0
+has_hid() { ls "$DRV/$1" 2>/dev/null | grep -qE '^[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}$'; }
+case "$1" in
+pre)
+    : > "$STATE"
+    for e in "$DRV"/spi*; do
+        n=$(basename "$e"); [[ "$n" =~ ^spi[0-9]+\.[0-9]+$ ]] || continue
+        has_hid "$n" && echo "$n" >> "$STATE"
+    done ;;
+post)
+    [ -s "$STATE" ] || exit 0
+    for i in $(seq 1 30); do
+        missing=(); while read -r n; do has_hid "$n" || missing+=("$n"); done < "$STATE"
+        [ ${#missing[@]} -eq 0 ] && exit 0
+        sleep 0.1
+    done
+    for d in "${missing[@]}"; do
+        logger -t sl7-trackpad-rebind "$d not re-enumerated after resume, rebinding"
+        printf '%s' "$d" > "$DRV/unbind" 2>/dev/null; sleep 0.5
+        printf '%s' "$d" > "$DRV/bind" 2>/dev/null || logger -t sl7-trackpad-rebind "bind $d failed"
+    done ;;
+esac
+exit 0

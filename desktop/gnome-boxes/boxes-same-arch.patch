@@ -1,0 +1,7 @@
+--- a/src/util-app.vala
++++ b/src/util-app.vala
+@@ -557,2 +557,4 @@
+     public CPUArchCompatibility compare_cpu_architectures (string arch1, string arch2) {
++        if (arch1 == arch2)
++            return CPUArchCompatibility.IDENTICAL;
+         switch (arch2) {

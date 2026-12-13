@@ -1,0 +1,304 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# sl7-el2 - optional, EXPERIMENTAL EL2 (KVM virtualization) boot mode for the Surface Laptop 7.
+#
+#   sl7-el2 status
+#   sudo sl7-el2 enable  [--yes]
+#   sudo sl7-el2 disable
+#   sudo sl7-el2 refresh            (rewrite the EL2 boot entries; run by kernel-install)
+#
+# "enable" adds a SEPARATE UEFI boot entry, "Fedora EL2 (SL7)", at the END of the boot
+# order. Your normal Fedora entry, its GRUB menu and its default are never modified:
+#   UEFI shell -> qebspil (starts the DSPs) -> slbounce + Windows' tcblaunch.exe (switch to EL2)
+#   -> a dedicated GRUB that only lists /boot/loader/entries-el2 -> kernel-sl7 Image + EL2 DTB.
+# To boot it: shut down, hold Volume Up + press Power, "Boot configuration", start "Fedora EL2 (SL7)".
+set -euo pipefail
+
+ESP=/boot/efi
+EFIDIR=$ESP/EFI/sl7-el2
+EFIPATH='\EFI\sl7-el2'
+LABEL="Fedora EL2 (SL7)"
+STATE=/etc/sl7-el2
+LIBDIR=/usr/lib/sl7-el2
+ENTRIES=/boot/loader/entries-el2
+FWSRC=/usr/lib/firmware/updates/qcom/x1e80100/microsoft/Romulus
+FWDST=$ESP/firmware/qcom/x1e80100/microsoft/Romulus
+DSPFW="qcadsp8380.mbn adsp_dtbs.elf qccdsp8380.mbn cdsp_dtbs.elf"
+EFIGLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
+RTCVAR=/sys/firmware/efi/efivars/RTCInfo-882f8c2b-9646-435f-8de5-f208ff80c1bd
+MARK="# sl7-el2"
+
+die() { echo "sl7-el2: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run with sudo"; }
+efivars_ok() { [ -n "$(ls -A /sys/firmware/efi/efivars 2>/dev/null)" ]; }
+need_el1() {
+	efivars_ok || die "UEFI variables are not accessible (this is normal in an EL2 session).
+Boot Fedora normally (EL1) and run this command again."
+}
+in_el2() { [ -e /dev/kvm ]; }
+model() { # 13 or 15
+	if tr '\0' '\n' < /sys/firmware/devicetree/base/compatible 2>/dev/null | grep -q romulus15; then
+		echo 15
+	else
+		echo 13
+	fi
+}
+
+boot_prefix() { # path of /boot inside the partition GRUB reads
+	if mountpoint -q /boot; then echo ""; else echo "/boot"; fi
+}
+
+rtc_offset() { # Linux cannot read the RTC offset from UEFI in EL2: pass it on the command line
+	if [ -r "$RTCVAR" ]; then
+		local gps
+		gps=$(od -An -t u4 -j 4 -N 4 --endian=little "$RTCVAR" | tr -d ' ')
+		echo $(( (gps + 315964800) % 4294967296 )) > "$STATE/rtc-offset"
+	fi
+	cat "$STATE/rtc-offset" 2>/dev/null || true
+}
+
+base_cmdline() {
+	local c
+	if [ -s /etc/kernel/cmdline ]; then
+		c=$(cat /etc/kernel/cmdline)
+	else
+		c=$(sed -E 's/(^| )(BOOT_IMAGE|initrd)=[^ ]*//g' /proc/cmdline)
+	fi
+	# remove EL2-only options a previous EL2 session may have left
+	echo "$c" | sed -E 's/(^| )(id_aa64mmfr0\.ecv|rtc_pm8xxx\.efi_offset)=[^ ]*//g; s/^ +//'
+}
+
+# ---- boot entries -------------------------------------------------------------------------
+write_entry() { # KVER
+	local kver=$1 m=/lib/modules/$1 mid pfx off dtb opts
+	[ -f "$m/Image-el2" ] || return 0        # not a kernel-sl7 kernel
+	mid=$(cat /etc/machine-id)
+	pfx=$(boot_prefix)
+	dtb=x1e80100-microsoft-romulus$(model)-el2.dtb
+	[ -f "$m/dtb/qcom/$dtb" ] || { echo "sl7-el2: $dtb missing for $kver" >&2; return 0; }
+	[ -f "/boot/initramfs-$kver.img" ] || { echo "sl7-el2: no initramfs for $kver yet" >&2; return 0; }
+	install -m644 "$m/Image-el2" "/boot/vmlinuz-$kver-el2"
+	install -D -m644 "$m/dtb/qcom/$dtb" "/boot/dtb-$kver-el2/$dtb"
+	off=$(rtc_offset)
+	opts="$(base_cmdline) id_aa64mmfr0.ecv=1${off:+ rtc_pm8xxx.efi_offset=$off}"
+	mkdir -p "$ENTRIES"
+	cat > "$ENTRIES/$mid-$kver-el2.conf" <<-EOF
+	title Fedora EL2 ($kver)
+	version $kver-el2
+	linux $pfx/vmlinuz-$kver-el2
+	initrd $pfx/initramfs-$kver.img
+	devicetree $pfx/dtb-$kver-el2/$dtb
+	options $opts
+	grub_users \$grub_users
+	grub_arg --unrestricted
+	grub_class fedora
+	EOF
+	echo "EL2 entry: $ENTRIES/$mid-$kver-el2.conf"
+}
+
+remove_entry() { # KVER
+	rm -f "$ENTRIES"/*-"$1"-el2.conf "/boot/vmlinuz-$1-el2"
+	rm -rf "/boot/dtb-$1-el2"
+}
+
+refresh() {
+	[ -f "$STATE/enabled" ] || return 0
+	local k
+	for k in /lib/modules/*/Image-el2; do
+		[ -e "$k" ] && write_entry "$(basename "$(dirname "$k")")"
+	done
+	# entries whose kernel is gone
+	for k in "$ENTRIES"/*-el2.conf; do
+		[ -e "$k" ] || continue
+		k=$(sed -n 's/^version \(.*\)-el2$/\1/p' "$k")
+		[ -n "$k" ] && [ ! -d "/lib/modules/$k" ] && remove_entry "$k"
+	done
+	return 0
+}
+
+# ---- Windows (tcblaunch.exe) ------------------------------------------------------------
+WINMNT="" WINTMP=""
+find_windows() {
+	local m dev fs
+	while read -r dev m fs _; do
+		m=${m//\\040/ }
+		[ -f "$m/Windows/System32/tcblaunch.exe" ] && { WINMNT=$m; return 0; }
+	done < /proc/mounts
+	while read -r dev fs; do
+		[ "$fs" = ntfs ] || continue
+		WINTMP=$(mktemp -d)
+		if mount -t ntfs3 -o ro "$dev" "$WINTMP" 2>/dev/null; then
+			[ -f "$WINTMP/Windows/System32/tcblaunch.exe" ] && { WINMNT=$WINTMP; return 0; }
+			umount "$WINTMP"
+		fi
+		rmdir "$WINTMP"; WINTMP=""
+	done < <(lsblk -rno PATH,FSTYPE)
+	return 1
+}
+release_windows() { [ -n "$WINTMP" ] && { umount "$WINTMP"; rmdir "$WINTMP"; WINTMP=""; }; return 0; }
+
+# ---- GRUB for the EL2 entry -------------------------------------------------------------
+build_grub() {
+	local t uuid
+	t=$(mktemp -d)
+	uuid=$(findmnt -no UUID -T /boot)
+	cat > "$t/grub.cfg" <<-EOF
+	# GRUB of the "$LABEL" UEFI entry: shows only $ENTRIES.
+	search --no-floppy --fs-uuid --set=dev $uuid
+	set blsdir=$(boot_prefix)/loader/entries-el2
+	export blsdir
+	configfile (\$dev)$(boot_prefix)/grub2/grub.cfg
+	EOF
+	# read by Fedora's grub.cfg (01_users) after saved_entry: newest EL2 kernel by default
+	echo 'set default=0' > "$t/user.cfg"
+	grub2-mkstandalone -O arm64-efi -o "$EFIDIR/grub-el2.efi" \
+		--modules="part_gpt fat ext2 btrfs search configfile normal blscfg loadenv test regexp echo linux fdt increment gfxterm gfxmenu png all_video efi_gop font" \
+		"boot/grub/grub.cfg=$t/grub.cfg" "boot/grub/user.cfg=$t/user.cfg"
+	rm -f "$t/grub.cfg" "$t/user.cfg"; rmdir "$t"
+}
+
+write_startup() {
+	cat > "$1" <<-EOF
+	echo -off
+	$MARK - written by sl7-el2, removed by "sl7-el2 disable"
+	for %a in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9
+	  if exist %a:$EFIPATH\\slbounce.efi then
+	    %a:
+	    cd $EFIPATH
+	    load qebspilaa64.efi
+	    load slbounce.efi
+	    $EFIPATH\\grub-el2.efi
+	  endif
+	endfor
+	EOF
+}
+
+# ---- commands -----------------------------------------------------------------------------
+cmd_status() {
+	if in_el2; then echo "Running in EL2: /dev/kvm is available."; else echo "Running in EL1 (normal mode)."; fi
+	if [ -f "$STATE/enabled" ]; then
+		echo "EL2 boot entry: enabled (UEFI entry \"$LABEL\")."
+		ls "$ENTRIES"/*.conf 2>/dev/null | sed 's/^/  /'
+	else
+		echo "EL2 boot entry: disabled."
+	fi
+}
+
+cmd_enable() {
+	need_root; need_el1
+	local yes=${1:-}
+	[ -d "$ESP/EFI" ] || die "the EFI system partition is not mounted on $ESP"
+	mountpoint -q /boot || die "a separate /boot partition is required (Fedora's default layout)"
+	if [ "$(od -An -t u1 -j 4 -N 1 /sys/firmware/efi/efivars/SecureBoot-$EFIGLOBAL 2>/dev/null | tr -d ' ')" = 1 ]; then
+		die "Secure Boot is on. The EL2 tools are not signed: turn Secure Boot off in the Surface UEFI first."
+	fi
+	ls /lib/modules/*/Image-el2 >/dev/null 2>&1 || die "no kernel-sl7 kernel installed"
+	for f in $DSPFW; do
+		[ -f "$FWSRC/$f" ] || die "$FWSRC/$f missing: run 'sudo sl7-firmware' first"
+	done
+	for f in slbounce.efi qebspilaa64.efi; do [ -f "$LIBDIR/$f" ] || die "$LIBDIR/$f missing"; done
+	[ -f /usr/share/edk2/aarch64/Shell.efi ] || die "UEFI shell missing: sudo dnf install edk2-shell-aa64"
+	command -v grub2-mkstandalone >/dev/null || die "sudo dnf install grub2-tools-extra"
+	if [ -e "$ESP/startup.nsh" ] && ! grep -q "$MARK" "$ESP/startup.nsh"; then
+		die "$ESP/startup.nsh exists and was not written by sl7-el2: move it away first"
+	fi
+
+	if [ "$yes" != --yes ]; then
+		cat <<-'EOF'
+
+		 ********************************************************************************
+		  EL2 MODE IS EXPERIMENTAL. USE IT AT YOUR OWN RISK.
+		  - It runs Microsoft's tcblaunch.exe (Secure Launch) from your Windows partition
+		    to switch the CPU to EL2. Future Windows updates can change this file and make
+		    the EL2 entry hang at boot.
+		  - In EL2, UEFI variables are not accessible (do not run efibootmgr there) and
+		    the clock offset is read once from UEFI by this command.
+		  - Your normal Fedora entry is NOT modified: if the EL2 entry fails, hold the
+		    power button to turn off; the next boot is a normal one.
+		 ********************************************************************************
+		EOF
+		read -r -p 'Type "I accept" to continue: ' ans
+		[ "$ans" = "I accept" ] || die "cancelled"
+	fi
+
+	mkdir -p "$STATE"
+	find_windows || die "Windows partition with System32/tcblaunch.exe not found"
+	trap release_windows EXIT
+	local free
+	free=$(df --output=avail -k "$ESP" | tail -1)
+	[ "$free" -gt 40000 ] || die "not enough free space on the EFI partition (40 MB needed)"
+
+	echo "== EFI tools -> $EFIDIR"
+	mkdir -p "$EFIDIR" "$FWDST"
+	install -m644 "$LIBDIR/slbounce.efi" "$LIBDIR/qebspilaa64.efi" "$EFIDIR/"
+	install -m644 /usr/share/edk2/aarch64/Shell.efi "$EFIDIR/Shell.efi"
+	install -m644 "$WINMNT/Windows/System32/tcblaunch.exe" "$ESP/tcblaunch.exe"
+	release_windows
+	echo "== DSP firmware -> $FWDST (qebspil loads it before Linux)"
+	for f in $DSPFW; do install -m644 "$FWSRC/$f" "$FWDST/"; done
+	echo "== GRUB for the EL2 entry"
+	build_grub
+	echo "== startup.nsh"
+	write_startup "$ESP/startup.nsh"
+	cp "$ESP/startup.nsh" "$EFIDIR/startup.nsh"
+
+	touch "$STATE/enabled"
+	echo "== EL2 boot entries"
+	refresh
+	# the DCC console (hvc0) freezes the machine in EL2
+	systemctl mask --quiet serial-getty@hvc0.service
+
+	echo "== UEFI boot entry"
+	local esp disk part num order
+	if [ ! -f "$STATE/bootnum" ] || ! efibootmgr | grep -q "^Boot$(cat "$STATE/bootnum")"; then
+		esp=$(findmnt -no SOURCE "$ESP")
+		disk=/dev/$(lsblk -no PKNAME "$esp")
+		part=$(cat "/sys/class/block/$(basename "$esp")/partition")
+		order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+		# -C: create without touching BootOrder; then append it at the END of the order.
+		efibootmgr -q -C -d "$disk" -p "$part" -L "$LABEL" -l "$EFIPATH\\Shell.efi" \
+			-u -- Shell.efi -nomap -noversion -delay 0
+		num=$(efibootmgr | sed -n "s/^Boot\([0-9A-F]\{4\}\)[* ] $LABEL\b.*/\1/p" | tail -1)
+		[ -n "$num" ] || die "could not create the UEFI entry"
+		echo "$num" > "$STATE/bootnum"
+		efibootmgr -q -o "${order:+$order,}$num"
+	fi
+	echo
+	echo "Done. To start in EL2: shut down, hold Volume Up and press Power, open"
+	echo "\"Boot configuration\" and start \"$LABEL\". Normal boots are unchanged."
+}
+
+cmd_disable() {
+	need_root; need_el1
+	local num
+	if [ -f "$STATE/bootnum" ]; then
+		num=$(cat "$STATE/bootnum")
+		efibootmgr | grep -q "^Boot$num[* ] $LABEL" && efibootmgr -q -b "$num" -B
+	fi
+	if [ -f "$ESP/startup.nsh" ] && grep -q "$MARK" "$ESP/startup.nsh"; then rm -f "$ESP/startup.nsh"; fi
+	rm -f "$EFIDIR"/{slbounce.efi,qebspilaa64.efi,Shell.efi,grub-el2.efi,startup.nsh} "$ESP/tcblaunch.exe"
+	rmdir "$EFIDIR" 2>/dev/null || true
+	for f in $DSPFW; do rm -f "$FWDST/$f"; done
+	rmdir -p "$FWDST" 2>/dev/null || true
+	local e k
+	for e in "$ENTRIES"/*-el2.conf; do
+		[ -e "$e" ] || continue
+		k=$(sed -n 's/^version \(.*\)-el2$/\1/p' "$e")
+		[ -n "$k" ] && remove_entry "$k"
+	done
+	rmdir "$ENTRIES" 2>/dev/null || true
+	systemctl unmask --quiet serial-getty@hvc0.service
+	rm -f "$STATE/enabled" "$STATE/bootnum" "$STATE/rtc-offset"
+	rmdir "$STATE" 2>/dev/null || true
+	echo "EL2 mode removed."
+}
+
+case "${1:-status}" in
+	status) cmd_status ;;
+	enable) cmd_enable "${2:-}" ;;
+	disable) cmd_disable ;;
+	refresh) need_root; refresh ;;
+	add-kernel) need_root; [ -f "$STATE/enabled" ] && write_entry "$2" || true ;;
+	remove-kernel) need_root; remove_entry "$2" ;;
+	*) sed -n '3,15s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

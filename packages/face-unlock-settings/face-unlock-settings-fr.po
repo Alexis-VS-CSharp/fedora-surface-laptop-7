@@ -1,0 +1,240 @@
+# French translation of face-unlock-settings.
+# SPDX-License-Identifier: MIT
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: fr\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "Howdy is not installed"
+msgstr "Howdy n'est pas installé"
+
+msgid "Starting the camera…"
+msgstr "Démarrage de la caméra…"
+
+#, python-format
+msgid "Camera unreadable or busy (code %s)"
+msgstr "Caméra illisible ou occupée (code %s)"
+
+msgid "Image too dark: move closer to the camera"
+msgstr "Image trop sombre : rapprochez-vous de la caméra"
+
+msgid "No face detected"
+msgstr "Aucun visage détecté"
+
+msgid "Several faces detected"
+msgstr "Plusieurs visages détectés"
+
+msgid "Face detected"
+msgstr "Visage détecté"
+
+msgid "Add a face"
+msgstr "Ajouter un visage"
+
+msgid "Name of this face"
+msgstr "Nom de ce visage"
+
+msgid "Save the face"
+msgstr "Enregistrer le visage"
+
+msgid "Look at the camera"
+msgstr "Regardez la caméra"
+
+msgid "Face the screen at your usual distance"
+msgstr "Tenez-vous face à l'écran, à distance normale d'utilisation"
+
+msgid "Saving…"
+msgstr "Enregistrement…"
+
+msgid "Do not move"
+msgstr "Ne bougez pas"
+
+msgid "Click “Save” when your face is framed"
+msgstr "Cliquez sur « Enregistrer » quand votre visage est encadré"
+
+msgid "Administrator authorization required"
+msgstr "Autorisation administrateur requise"
+
+msgid "Restart the camera"
+msgstr "Relancer la caméra"
+
+msgid "Camera stopped"
+msgstr "Caméra arrêtée"
+
+msgid "Timed out, restart the camera to try again"
+msgstr "Délai dépassé, relancez la caméra pour réessayer"
+
+msgid "Error"
+msgstr "Erreur"
+
+msgid "Test recognition"
+msgstr "Tester la reconnaissance"
+
+msgid "Test again"
+msgstr "Tester à nouveau"
+
+msgid "Analysing…"
+msgstr "Analyse…"
+
+#, python-format
+msgid "Best distance: %s (threshold %s, lower = closer match)"
+msgstr "Meilleur écart : %s (seuil %s, plus bas = plus ressemblant)"
+
+msgid "Face recognized"
+msgstr "Visage reconnu"
+
+#, python-format
+msgid "Distance %s (threshold %s)"
+msgstr "Écart %s (seuil %s)"
+
+msgid "Face not recognized"
+msgstr "Visage non reconnu"
+
+msgid "Add a face in this lighting, or raise the threshold in the advanced settings"
+msgstr "Ajoutez un visage dans ces conditions d'éclairage, ou augmentez le seuil dans les réglages avancés"
+
+msgid "Face Recognition"
+msgstr "Reconnaissance faciale"
+
+msgid "Unlock your session and approve administrator requests by looking at the infrared camera."
+msgstr "Déverrouillez votre session et validez les demandes d'administration en regardant la caméra infrarouge."
+
+msgid "Your password is always accepted too"
+msgstr "Le mot de passe reste toujours accepté"
+
+msgid "Saved faces"
+msgstr "Visages enregistrés"
+
+msgid "Several faces (glasses, different lighting…) improve recognition."
+msgstr "Plusieurs visages (lunettes, éclairage différent…) améliorent la reconnaissance."
+
+msgid "Use for"
+msgstr "Utiliser pour"
+
+msgid "Login and lock screen"
+msgstr "Connexion et écran de verrouillage"
+
+msgid "sudo commands"
+msgstr "Commandes sudo"
+
+msgid "In the terminal, instead of your password"
+msgstr "Dans le terminal, à la place du mot de passe"
+
+msgid "Advanced"
+msgstr "Avancé"
+
+msgid "Advanced settings"
+msgstr "Réglages avancés"
+
+msgid "Threshold, timeout, infrared exposure"
+msgstr "Seuil, délai, exposition infrarouge"
+
+msgid "Recognition threshold"
+msgstr "Seuil de reconnaissance"
+
+msgid "Lower = stricter (3.5 recommended; above 4.5, risk of false positives)"
+msgstr "Plus bas = plus strict (3,5 recommandé ; au-delà de 4,5 risque de faux positifs)"
+
+msgid "Timeout (seconds)"
+msgstr "Délai maximal (secondes)"
+
+msgid "How long to look for a face before asking for the password"
+msgstr "Durée de la recherche avant de demander le mot de passe"
+
+msgid "Infrared exposure"
+msgstr "Exposition infrarouge"
+
+msgid "Raise it if the image is too dark (default 300)"
+msgstr "Augmenter si l'image est trop sombre (300 par défaut)"
+
+msgid "Darkness tolerance"
+msgstr "Tolérance à l'obscurité"
+
+msgid "Percentage of black pixels above which a frame is ignored"
+msgstr "Pourcentage de pixels noirs au-delà duquel une image est ignorée"
+
+msgid "Announce the attempt"
+msgstr "Annoncer la tentative"
+
+msgid "Shows “Attempting face recognition” in the terminal"
+msgstr "Affiche « Tentative de reconnaissance faciale » dans le terminal"
+
+msgid "No saved face"
+msgstr "Aucun visage enregistré"
+
+msgid "Add your face to use face recognition"
+msgstr "Ajoutez votre visage pour utiliser la reconnaissance faciale"
+
+msgid "Add"
+msgstr "Ajouter"
+
+msgid "Added on %B %-e, %Y at %H:%M"
+msgstr "Ajouté le %-e %B %Y à %H:%M"
+
+msgid "Rename"
+msgstr "Renommer"
+
+msgid "Remove"
+msgstr "Supprimer"
+
+msgid "Cannot start pkexec: "
+msgstr "Impossible de lancer pkexec : "
+
+msgid "Authorization denied"
+msgstr "Autorisation refusée"
+
+msgid "Failed: "
+msgstr "Échec : "
+
+#, python-format
+msgid "error %d"
+msgstr "erreur %d"
+
+msgid "Add a face first"
+msgstr "Ajoutez d'abord un visage"
+
+#, python-format
+msgid "Face %d"
+msgstr "Visage %d"
+
+msgid "My face"
+msgstr "Mon visage"
+
+#, python-format
+msgid "Face “%s” added"
+msgstr "Visage « %s » ajouté"
+
+msgid "Now turn on “Use for”"
+msgstr "Activez maintenant « Utiliser pour »"
+
+msgid "Face not saved"
+msgstr "Visage non enregistré"
+
+msgid "Authorization was denied"
+msgstr "L'autorisation a été refusée"
+
+msgid "Try again"
+msgstr "Réessayer"
+
+msgid "Rename the face"
+msgstr "Renommer le visage"
+
+#, python-format
+msgid "Remove “%s”?"
+msgstr "Supprimer « %s » ?"
+
+msgid "This was the last face: face recognition will not work until you add another one."
+msgstr "C'était le dernier visage : la reconnaissance faciale ne fonctionnera plus tant que vous n'en ajouterez pas un autre."
+
+msgid "Cancel"
+msgstr "Annuler"
+
+msgid "Face removed"
+msgstr "Visage supprimé"
+
+#. Shown in GNOME Settings > Users (gnome-control-center patch)
+msgid "On"
+msgstr "Activée"
+
+msgid "Off"
+msgstr "Désactivée"

@@ -1,0 +1,4 @@
+# Installed by sl7-gnome-extensions: enabled for every user by default
+# (users can still turn them off in the Extensions app).
+[org.gnome.shell]
+enabled-extensions=['precise-battery@sl7-fedora', 'lock-screen-delay@sl7-fedora']

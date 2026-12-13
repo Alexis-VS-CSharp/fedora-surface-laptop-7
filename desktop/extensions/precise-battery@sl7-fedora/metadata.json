@@ -1,0 +1,12 @@
+{
+  "uuid": "precise-battery@sl7-fedora",
+  "name": "Precise Battery Icon",
+  "description": "Panel battery icon in 5 % steps (rounded to the nearest), drawn from the Adwaita icons. Also shown on the lock screen.",
+  "shell-version": [
+    "51"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
+}

@@ -1,0 +1,668 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# "Face Recognition": graphical settings for Howdy (GTK 4 / libadwaita).
+# Reading and camera access as the user (uaccess ACL on /dev/media0);
+# every write goes through pkexec /usr/libexec/face-unlock-helper.
+import configparser
+import json
+import os
+import pwd
+import re
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+import gettext
+import locale
+try:
+	locale.setlocale(locale.LC_ALL, "")
+except locale.Error:
+	pass
+_ = gettext.translation("face-unlock-settings", fallback=True).gettext
+
+APP_ID = "org.sl7.FaceUnlock"
+HELPER = "/usr/libexec/face-unlock-helper"
+CONFIG = "/etc/howdy/config.ini"
+MODELS_DIR = "/etc/howdy/models"
+PAM_SUDO = "/etc/pam.d/sudo"
+PAM_GDM = "/etc/pam.d/gdm-password"
+HOWDY_LINE = re.compile(r"^\s*auth\s+.*\bpam_howdy\.so\b", re.M)
+CAMERA_MAX_S = 90  # the camera (and IR LEDs) stop by themselves after this delay
+ENROLL_SAMPLES = 3
+
+USER = pwd.getpwuid(os.getuid()).pw_name
+
+
+def howdy_dir():
+	for p in sys.path:
+		d = os.path.join(p, "howdy")
+		if os.path.isfile(os.path.join(d, "paths_factory.py")):
+			return d
+	return None
+
+
+def read_config():
+	c = configparser.ConfigParser(interpolation=None)
+	c.read(CONFIG)
+	return c
+
+
+def read_models():
+	try:
+		with open(os.path.join(MODELS_DIR, USER + ".dat")) as f:
+			return json.load(f)
+	except (FileNotFoundError, ValueError):
+		return []
+
+
+def pam_enabled(path):
+	try:
+		with open(path) as f:
+			return bool(HOWDY_LINE.search(f.read()))
+	except OSError:
+		return False
+
+
+def fmt_num(v):
+	return ("%.1f" % v).replace(".", ",")
+
+
+# ---------------------------------------------------------------- camera
+
+class CameraSession(threading.Thread):
+	"""Reads the IR camera through Howdy's VideoCapture and detects faces.
+
+	mode "preview": preview + detection; "enroll": collects encodings while
+	collecting is true; "test": compares with encodings (like compare.py).
+	Callbacks are called in the main thread."""
+
+	active = set()
+
+	def __init__(self, mode, on_frame, on_status, on_done, encodings=None):
+		super().__init__(daemon=True)
+		CameraSession.active.add(self)
+		self.mode = mode
+		self.on_frame, self.on_status, self.on_done = on_frame, on_status, on_done
+		self.encodings = encodings or []
+		self.collecting = False
+		self.collected = []
+		self._halt = threading.Event()
+
+	def stop(self):
+		self._halt.set()
+
+	def _ui(self, fn, *a):
+		GLib.idle_add(lambda: (fn(*a), False)[1])
+
+	def run(self):
+		vc = None
+		result = None
+		try:
+			hd = howdy_dir()
+			if not hd:
+				raise RuntimeError(_("Howdy is not installed"))
+			if hd not in sys.path:
+				sys.path.insert(0, hd)
+			self._ui(self.on_status, _("Starting the camera…"), None)
+			import cv2
+			import dlib
+			import numpy as np
+			import paths_factory
+			from recorders.video_capture import VideoCapture
+
+			config = read_config()
+			detector = dlib.get_frontal_face_detector()
+			pose = dlib.shape_predictor(paths_factory.shape_predictor_5_face_landmarks_path())
+			encoder = dlib.face_recognition_model_v1(paths_factory.dlib_face_recognition_resnet_model_v1_path())
+			certainty = config.getfloat("video", "certainty", fallback=3.5) / 10
+			dark_threshold = config.getfloat("video", "dark_threshold", fallback=60)
+			max_height = config.getfloat("video", "max_height", fallback=320)
+			clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+			known = np.array(self.encodings) if self.encodings else None
+
+			vc = VideoCapture(config)
+			start = time.monotonic()
+			best = None
+			last_sample = 0
+			while not self._halt.is_set():
+				if time.monotonic() - start > CAMERA_MAX_S:
+					result = ("timeout", None)
+					break
+				frame, gs = vc.read_frame()
+				h, w = gs.shape[:2]
+				scale = min(1.0, max_height / h)
+				small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale != 1 else frame
+				sgs = clahe.apply(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+				hist = cv2.calcHist([sgs], [0], None, [8], [0, 256])
+				total = float(np.sum(hist))
+				darkness = float(hist[0][0] / total * 100) if total else 100
+				faces = [] if darkness > dark_threshold else list(detector(sgs, 1))
+
+				state = "dark" if darkness > dark_threshold else ("none" if not faces else ("many" if len(faces) > 1 else "one"))
+				good = None
+				if self.mode == "test" and known is not None and faces:
+					for f in faces:
+						enc = np.array(encoder.compute_face_descriptor(small, pose(small, f), 1))
+						d = float(np.min(np.linalg.norm(known - enc, axis=1)))
+						best = d if best is None else min(best, d)
+						if 0 < d < certainty:
+							good = d
+					self._ui(self.on_status, None, {"best": best * 10, "match": good * 10 if good else None,
+						"state": state})
+				elif self.mode == "enroll" and self.collecting and state == "one" \
+						and time.monotonic() - last_sample > 0.3:
+					f = faces[0]
+					r = dlib.rectangle(int(f.left() / scale), int(f.top() / scale),
+						int(f.right() / scale), int(f.bottom() / scale))
+					enc = encoder.compute_face_descriptor(frame, pose(frame, r), 1)
+					self.collected.append([float(x) for x in enc])
+					last_sample = time.monotonic()
+					self._ui(self.on_status, None, {"state": state, "progress": len(self.collected) / ENROLL_SAMPLES})
+					if len(self.collected) >= ENROLL_SAMPLES:
+						result = ("enrolled", self.collected)
+						break
+				else:
+					self._ui(self.on_status, None, {"state": state})
+
+				# preview: mirrored, frame around faces, half resolution
+				pw, ph = w // 2, h // 2
+				prev = cv2.resize(cv2.flip(gs, 1), (pw, ph), interpolation=cv2.INTER_AREA)
+				rgb = np.ascontiguousarray(np.dstack([prev] * 3))
+				col = (87, 227, 137) if state == "one" else (248, 228, 92)
+				k = 0.5 / scale  # detection -> preview coordinates
+				for f in faces:
+					cv2.rectangle(rgb, (pw - int(f.right() * k), int(f.top() * k)),
+						(pw - int(f.left() * k), int(f.bottom() * k)), col, 2, cv2.LINE_AA)
+				self._ui(self.on_frame, rgb.tobytes(), pw, ph)
+				if self.mode == "test" and good:
+					result = ("match", good * 10)
+					time.sleep(0.8)
+					break
+		except SystemExit as e:
+			result = ("error", _("Camera unreadable or busy (code %s)") % e.code)
+		except Exception as e:  # noqa: BLE001
+			result = ("error", str(e))
+		finally:
+			if vc is not None:
+				try:
+					vc.release()
+				except Exception:  # noqa: BLE001
+					pass
+			CameraSession.active.discard(self)
+		if not self._halt.is_set():
+			self._ui(self.on_done, result)
+
+
+class CameraDialog(Adw.Dialog):
+	"""IR preview shared by "Add a face" and "Test"."""
+
+	def __init__(self, title):
+		super().__init__(title=title, content_width=420)
+		self.session = None
+		tv = Adw.ToolbarView()
+		tv.add_top_bar(Adw.HeaderBar())
+		self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+			margin_top=6, margin_bottom=18, margin_start=18, margin_end=18)
+		frame = Gtk.Frame(css_classes=["face-preview"])
+		self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True,
+			height_request=300, width_request=322)
+		frame.set_child(self.picture)
+		self.box.append(frame)
+		self.title_label = Gtk.Label(css_classes=["title-3"], wrap=True, justify=Gtk.Justification.CENTER)
+		self.sub_label = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
+		self.box.append(self.title_label)
+		self.box.append(self.sub_label)
+		tv.set_content(self.box)
+		self.set_child(tv)
+		self.connect("closed", lambda *_: self.stop())
+
+	def start(self, session):
+		self.stop()
+		self.session = session
+		session.start()
+
+	def stop(self):
+		if self.session:
+			self.session.stop()
+			self.session = None
+
+	def show_frame(self, data, w, h):
+		tex = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(data), w * 3)
+		self.picture.set_paintable(tex)
+
+	def set_text(self, title, sub=""):
+		self.title_label.set_label(title)
+		self.sub_label.set_label(sub)
+
+
+STATE_HINT = {
+	"dark": _("Image too dark: move closer to the camera"),
+	"none": _("No face detected"),
+	"many": _("Several faces detected"),
+	"one": _("Face detected"),
+}
+
+
+class EnrollDialog(CameraDialog):
+	def __init__(self, window, default_label):
+		super().__init__(_("Add a face"))
+		self.window = window
+		self.name_row = Adw.EntryRow(title=_("Name of this face"), text=default_label)
+		self.name_row.connect("changed", lambda *_: self._update_button())
+		lb = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+		lb.append(self.name_row)
+		self.box.append(lb)
+		self.progress = Gtk.ProgressBar(visible=False)
+		self.box.append(self.progress)
+		self.button = Gtk.Button(label=_("Save the face"), css_classes=["pill", "suggested-action"],
+			halign=Gtk.Align.CENTER, sensitive=False)
+		self.button.connect("clicked", self._on_save)
+		self.box.append(self.button)
+		self.face_ok = False
+		self.set_text(_("Look at the camera"), _("Face the screen at your usual distance"))
+		self._begin()
+
+	def _begin(self):
+		self.start(CameraSession("enroll", self.show_frame, self._status, self._done))
+
+	def _label(self):
+		return self.name_row.get_text().replace(",", "").strip()[:24]
+
+	def _update_button(self):
+		busy = self.session is not None and self.session.collecting
+		self.button.set_sensitive(self.face_ok and bool(self._label()) and not busy)
+
+	def _status(self, text, info):
+		if text:
+			self.set_text(text)
+			return
+		st = info["state"]
+		if self.session and self.session.collecting:
+			self.progress.set_fraction(info.get("progress", self.progress.get_fraction()))
+			self.set_text(_("Saving…"), _("Do not move"))
+		else:
+			self.face_ok = st == "one"
+			self.set_text(STATE_HINT[st], _("Click “Save” when your face is framed")
+				if st == "one" else _("Face the screen at your usual distance"))
+		self._update_button()
+
+	def _on_save(self, *_):
+		if not self.session:
+			self._begin()
+			return
+		self.session.collecting = True
+		self.progress.set_visible(True)
+		self.progress.set_fraction(0)
+		self.name_row.set_sensitive(False)
+		self._update_button()
+
+	def _done(self, result):
+		self.session = None
+		kind, val = result or ("error", "?")
+		if kind == "enrolled":
+			self.set_text(_("Saving…"), _("Administrator authorization required"))
+			self.window.add_model(self._label(), val, self)
+			return
+		self.progress.set_visible(False)
+		self.name_row.set_sensitive(True)
+		self.button.set_label(_("Restart the camera"))
+		self.button.set_sensitive(True)
+		self.face_ok = True
+		if kind == "timeout":
+			self.set_text(_("Camera stopped"), _("Timed out, restart the camera to try again"))
+		else:
+			self.set_text(_("Error"), val)
+		self.button.disconnect_by_func(self._on_save)
+		self.button.connect("clicked", self._restart)
+
+	def _restart(self, *_):
+		self.button.disconnect_by_func(self._restart)
+		self.button.connect("clicked", self._on_save)
+		self.button.set_label(_("Save the face"))
+		self.face_ok = False
+		self._begin()
+
+
+class TestDialog(CameraDialog):
+	def __init__(self, models, certainty):
+		super().__init__(_("Test recognition"))
+		self.models = models
+		self.certainty = certainty
+		self.again = Gtk.Button(label=_("Test again"), css_classes=["pill"], halign=Gtk.Align.CENTER, visible=False)
+		self.again.connect("clicked", lambda *_: self._begin())
+		self.box.append(self.again)
+		self._begin()
+
+	def _begin(self):
+		self.again.set_visible(False)
+		self.title_label.remove_css_class("success")
+		self.title_label.remove_css_class("error")
+		self.set_text(_("Look at the camera"))
+		encs = [e for m in self.models for e in m["data"]]
+		self.start(CameraSession("test", self.show_frame, self._status, self._done, encs))
+
+	def _status(self, text, info):
+		if text:
+			self.set_text(text)
+			return
+		st = info["state"]
+		if "best" in info and info["best"] is not None:
+			self.set_text(STATE_HINT[st] if st != "one" else _("Analysing…"),
+				_("Best distance: %s (threshold %s, lower = closer match)")
+				% (fmt_num(info["best"]), fmt_num(self.certainty)))
+		else:
+			self.set_text(STATE_HINT[st], "")
+
+	def _done(self, result):
+		self.session = None
+		kind, val = result or ("error", "?")
+		self.again.set_visible(True)
+		if kind == "match":
+			self.title_label.add_css_class("success")
+			self.set_text(_("Face recognized"), _("Distance %s (threshold %s)") % (fmt_num(val), fmt_num(self.certainty)))
+		elif kind == "timeout":
+			self.title_label.add_css_class("error")
+			self.set_text(_("Face not recognized"), _("Add a face in this lighting, or raise the threshold in the advanced settings"))
+		else:
+			self.title_label.add_css_class("error")
+			self.set_text(_("Error"), val)
+
+
+# ---------------------------------------------------------------- window
+
+class Window(Adw.ApplicationWindow):
+	def __init__(self, app):
+		super().__init__(application=app, title=_("Face Recognition"), default_width=640, default_height=760)
+		self.set_size_request(360, 400)
+		self.toasts = Adw.ToastOverlay()
+		tv = Adw.ToolbarView()
+		tv.add_top_bar(Adw.HeaderBar())
+		self.page = Adw.PreferencesPage()
+		tv.set_content(self.page)
+		self.toasts.set_child(tv)
+		self.set_content(self.toasts)
+		self._busy = False
+		self._loading = False
+		self._adv_timer = 0
+		self._build()
+		self.reload()
+
+	# -- construction
+	def _build(self):
+		g = Adw.PreferencesGroup(description=_("Unlock your session and approve administrator requests by looking at the infrared camera."))
+		self.enable_row = Adw.SwitchRow(title=_("Face Recognition"),
+			subtitle=_("Your password is always accepted too"))
+		self.enable_row.connect("notify::active", self._on_enable)
+		g.add(self.enable_row)
+		self.page.add(g)
+
+		self.models_group = Adw.PreferencesGroup(title=_("Saved faces"),
+			description=_("Several faces (glasses, different lighting…) improve recognition."))
+		add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=_("Add a face"),
+			css_classes=["flat"], valign=Gtk.Align.CENTER)
+		add.connect("clicked", self._on_add)
+		self.models_group.set_header_suffix(add)
+		self.models_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+		self.models_group.add(self.models_list)
+		self.page.add(self.models_group)
+
+		g = Adw.PreferencesGroup(title=_("Use for"))
+		self.gdm_row = Adw.SwitchRow(title=_("Login and lock screen"))
+		self.gdm_row.connect("notify::active", self._on_pam, "gdm")
+		self.sudo_row = Adw.SwitchRow(title=_("sudo commands"),
+			subtitle=_("In the terminal, instead of your password"))
+		self.sudo_row.connect("notify::active", self._on_pam, "sudo")
+		g.add(self.gdm_row)
+		g.add(self.sudo_row)
+		self.page.add(g)
+
+		g = Adw.PreferencesGroup()
+		self.test_row = Adw.ButtonRow(title=_("Test recognition"), start_icon_name="camera-web-symbolic")
+		self.test_row.connect("activated", self._on_test)
+		g.add(self.test_row)
+		self.page.add(g)
+
+		g = Adw.PreferencesGroup(title=_("Advanced"))
+		exp = Adw.ExpanderRow(title=_("Advanced settings"), subtitle=_("Threshold, timeout, infrared exposure"))
+		self.certainty_row = Adw.SpinRow.new_with_range(1.0, 6.0, 0.1)
+		self.certainty_row.set_digits(1)
+		self.certainty_row.set_title(_("Recognition threshold"))
+		self.certainty_row.set_subtitle(_("Lower = stricter (3.5 recommended; above 4.5, risk of false positives)"))
+		self.timeout_row = Adw.SpinRow.new_with_range(1, 20, 1)
+		self.timeout_row.set_title(_("Timeout (seconds)"))
+		self.timeout_row.set_subtitle(_("How long to look for a face before asking for the password"))
+		self.exposure_row = Adw.SpinRow.new_with_range(50, 1000, 10)
+		self.exposure_row.set_title(_("Infrared exposure"))
+		self.exposure_row.set_subtitle(_("Raise it if the image is too dark (default 300)"))
+		self.dark_row = Adw.SpinRow.new_with_range(10, 100, 1)
+		self.dark_row.set_title(_("Darkness tolerance"))
+		self.dark_row.set_subtitle(_("Percentage of black pixels above which a frame is ignored"))
+		self.notice_row = Adw.SwitchRow(title=_("Announce the attempt"),
+			subtitle=_("Shows “Attempting face recognition” in the terminal"))
+		for r in (self.certainty_row, self.timeout_row, self.exposure_row, self.dark_row):
+			r.connect("notify::value", self._on_advanced)
+			exp.add_row(r)
+		self.notice_row.connect("notify::active", self._on_advanced)
+		exp.add_row(self.notice_row)
+		g.add(exp)
+		self.page.add(g)
+
+	# -- state
+	def reload(self):
+		self._loading = True
+		c = read_config()
+		self.config = c
+		self.models = read_models()
+		self.enable_row.set_active(not c.getboolean("core", "disabled", fallback=False))
+		self.gdm_row.set_active(pam_enabled(PAM_GDM))
+		self.sudo_row.set_active(pam_enabled(PAM_SUDO))
+		self.certainty_row.set_value(c.getfloat("video", "certainty", fallback=3.5))
+		self.timeout_row.set_value(c.getint("video", "timeout", fallback=4))
+		self.exposure_row.set_value(c.getint("video", "vd55g0_exposure", fallback=300))
+		self.dark_row.set_value(c.getfloat("video", "dark_threshold", fallback=60))
+		self.notice_row.set_active(c.getboolean("core", "detection_notice", fallback=False))
+		self._fill_models()
+		self._loading = False
+
+	def _fill_models(self):
+		self.models_list.remove_all()
+		if not self.models:
+			row = Adw.ActionRow(title=_("No saved face"),
+				subtitle=_("Add your face to use face recognition"))
+			btn = Gtk.Button(label=_("Add"), valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+			btn.connect("clicked", self._on_add)
+			row.add_suffix(btn)
+			self.models_list.append(row)
+		for m in self.models:
+			when = GLib.DateTime.new_from_unix_local(m.get("time", 0)).format(_("Added on %B %-e, %Y at %H:%M"))
+			row = Adw.ActionRow(title=GLib.markup_escape_text(m["label"]), subtitle=when.replace("  ", " "))
+			row.add_prefix(Gtk.Image(icon_name="auth-face-symbolic"))
+			ren = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text=_("Rename"),
+				valign=Gtk.Align.CENTER, css_classes=["flat"])
+			ren.connect("clicked", self._on_rename, m["id"])
+			rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text=_("Remove"),
+				valign=Gtk.Align.CENTER, css_classes=["flat"])
+			rm.connect("clicked", self._on_remove, m["id"])
+			row.add_suffix(ren)
+			row.add_suffix(rm)
+			self.models_list.append(row)
+		self.test_row.set_sensitive(bool(self.models))
+
+	def toast(self, text):
+		self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+
+	# -- writes through pkexec
+	def run_helper(self, args, stdin=None, done=None):
+		flags = Gio.SubprocessFlags.STDERR_PIPE | (Gio.SubprocessFlags.STDIN_PIPE if stdin is not None else 0)
+		try:
+			p = Gio.Subprocess.new(["pkexec", HELPER] + args, flags)
+		except GLib.Error as e:
+			self.toast(_("Cannot start pkexec: ") + e.message)
+			if done:
+				done(False)
+			return
+
+		def finish(p, res):
+			try:
+				_, _, err = p.communicate_utf8_finish(res)
+			except GLib.Error as e:
+				err = e.message
+			ok = p.get_if_exited() and p.get_exit_status() == 0
+			if not ok:
+				st = p.get_exit_status() if p.get_if_exited() else -1
+				self.toast(_("Authorization denied") if st in (126, 127) else
+					_("Failed: ") + ((err or "").strip() or _("error %d") % st))
+			if done:
+				done(ok)
+			GLib.idle_add(lambda: (self.reload(), False)[1])
+
+		p.communicate_utf8_async(stdin, None, finish)
+
+	def save_models(self, models, done=None):
+		self.run_helper(["models-save"], json.dumps(models), done)
+
+	# -- actions
+	def _on_enable(self, row, _p):
+		if self._loading:
+			return
+		self.run_helper(["config-set", "core.disabled=%s" % ("false" if row.get_active() else "true")])
+
+	def _on_pam(self, row, _p, target):
+		if self._loading:
+			return
+		if row.get_active() and not self.models:
+			self.toast(_("Add a face first"))
+		self.run_helper(["pam", target, "on" if row.get_active() else "off"])
+
+	def _on_advanced(self, *_):
+		if self._loading:
+			return
+		if self._adv_timer:
+			GLib.source_remove(self._adv_timer)
+		self._adv_timer = GLib.timeout_add(900, self._apply_advanced)
+
+	def _apply_advanced(self):
+		self._adv_timer = 0
+		self.run_helper(["config-set",
+			"video.certainty=%.1f" % self.certainty_row.get_value(),
+			"video.timeout=%d" % self.timeout_row.get_value(),
+			"video.vd55g0_exposure=%d" % self.exposure_row.get_value(),
+			"video.dark_threshold=%d" % self.dark_row.get_value(),
+			"core.detection_notice=%s" % ("true" if self.notice_row.get_active() else "false")])
+		return False
+
+	def _on_add(self, *_):
+		n = len(self.models) + 1
+		EnrollDialog(self, _("Face %d") % n if self.models else _("My face")).present(self)
+
+	def add_model(self, label, data, dialog):
+		models = read_models()
+		models.append({"time": int(time.time()), "label": label,
+			"id": (models[-1]["id"] + 1) if models else 0, "data": data})
+
+		def done(ok):
+			if ok:
+				dialog.close()
+				self.toast(_("Face “%s” added") % label)
+				if not models[:-1] and not (self.gdm_row.get_active() or self.sudo_row.get_active()):
+					self.toast(_("Now turn on “Use for”"))
+			else:
+				dialog.set_text(_("Face not saved"), _("Authorization was denied"))
+				dialog.button.set_label(_("Try again"))
+				dialog.button.set_sensitive(True)
+				dialog.name_row.set_sensitive(True)
+				dialog.progress.set_visible(False)
+		self.save_models(models, done)
+
+	def _find(self, mid):
+		return next((m for m in self.models if m["id"] == mid), None)
+
+	def _on_rename(self, _b, mid):
+		m = self._find(mid)
+		if not m:
+			return
+		d = Adw.AlertDialog(heading=_("Rename the face"))
+		entry = Gtk.Entry(text=m["label"], max_length=24, activates_default=True)
+		d.set_extra_child(entry)
+		d.add_response("cancel", _("Cancel"))
+		d.add_response("ok", _("Rename"))
+		d.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+		d.set_default_response("ok")
+
+		def resp(d, r):
+			name = entry.get_text().replace(",", "").strip()[:24]
+			if r == "ok" and name and name != m["label"]:
+				models = read_models()
+				for x in models:
+					if x["id"] == mid:
+						x["label"] = name
+				self.save_models(models)
+		d.connect("response", resp)
+		d.present(self)
+
+	def _on_remove(self, _b, mid):
+		m = self._find(mid)
+		if not m:
+			return
+		last = len(self.models) == 1
+		d = Adw.AlertDialog(heading=_("Remove “%s”?") % m["label"],
+			body=_("This was the last face: face recognition will not work until you add another one.") if last else "")
+		d.add_response("cancel", _("Cancel"))
+		d.add_response("rm", _("Remove"))
+		d.set_response_appearance("rm", Adw.ResponseAppearance.DESTRUCTIVE)
+
+		def resp(d, r):
+			if r == "rm":
+				self.save_models([x for x in read_models() if x["id"] != mid],
+					lambda ok: ok and self.toast(_("Face removed")))
+		d.connect("response", resp)
+		d.present(self)
+
+	def _on_test(self, *_):
+		TestDialog(read_models(), self.certainty_row.get_value()).present(self)
+
+
+CSS = b"""
+.face-preview { background: black; border-radius: 12px; }
+.face-preview picture { border-radius: 12px; }
+"""
+
+
+class App(Adw.Application):
+	def __init__(self):
+		super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+		GLib.set_application_name(_("Face Recognition"))
+
+	def do_startup(self):
+		Adw.Application.do_startup(self)
+		css = Gtk.CssProvider()
+		css.load_from_data(CSS, len(CSS))
+		Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+			Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+		q = Gio.SimpleAction(name="quit")
+		q.connect("activate", lambda *_: self.quit())
+		self.add_action(q)
+		self.set_accels_for_action("app.quit", ["<Control>q"])
+		self.set_accels_for_action("window.close", ["<Control>w"])
+
+	def do_shutdown(self):
+		# turn off the camera and IR LEDs before quitting
+		for s in list(CameraSession.active):
+			s.stop()
+		for s in list(CameraSession.active):
+			s.join(3)
+		Adw.Application.do_shutdown(self)
+
+	def do_activate(self):
+		w = self.props.active_window or Window(self)
+		w.present()
+
+
+if __name__ == "__main__":
+	sys.exit(App().run(sys.argv))

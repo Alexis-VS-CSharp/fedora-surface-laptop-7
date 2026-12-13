@@ -1,0 +1,10 @@
+# Settings for surface-kbd-autolight.service (restart it after editing).
+# Keyboard turns on below LUX_ON and off above LUX_OFF (the gap avoids
+# flicker); a change must last SETTLE_S seconds. Current light: sl7-sensors lux
+LUX_ON=10
+LUX_OFF=30
+# Level when on, 0..12
+LEVEL=12
+SETTLE_S=5
+# Backlight key (toggle cycles off -> STEP -> ... -> 12 -> off)
+STEP=4
