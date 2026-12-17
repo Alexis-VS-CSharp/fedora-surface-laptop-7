@@ -1,0 +1,13 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+# sl7-base: replaces /usr/lib/NetworkManager/dispatcher.d/04-iscsi (same name in /etc wins).
+# Fedora's one queues "reload iscsi.service" as soon as "lo" is up, even when iSCSI is not
+# used. That job waits for network-online.target, remote-fs.target waits for the job and
+# the login screen for remote-fs.target: up to 60 s lost without network.
+# Reloading an inactive service does nothing anyway: only reload it when it runs.
+case "$2" in
+	up|vpn-up)
+		/usr/bin/systemctl -q is-active iscsi.service || exit 0
+		/usr/bin/systemctl --no-block reload iscsi.service || :
+		;;
+esac

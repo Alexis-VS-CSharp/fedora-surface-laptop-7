@@ -292,7 +292,7 @@ class EnrollDialog(CameraDialog):
 				if st == "one" else _("Face the screen at your usual distance"))
 		self._update_button()
 
-	def _on_save(self, *_):
+	def _on_save(self, *_args):
 		if not self.session:
 			self._begin()
 			return
@@ -321,7 +321,7 @@ class EnrollDialog(CameraDialog):
 		self.button.disconnect_by_func(self._on_save)
 		self.button.connect("clicked", self._restart)
 
-	def _restart(self, *_):
+	def _restart(self, *_args):
 		self.button.disconnect_by_func(self._restart)
 		self.button.connect("clicked", self._on_save)
 		self.button.set_label(_("Save the face"))
@@ -495,7 +495,8 @@ class Window(Adw.ApplicationWindow):
 		self.test_row.set_sensitive(bool(self.models))
 
 	def toast(self, text):
-		self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+		# Adw.Toast titles are Pango markup: a traceback ("<module>") left it empty
+		self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
 
 	# -- writes through pkexec
 	def run_helper(self, args, stdin=None, done=None):
@@ -510,7 +511,7 @@ class Window(Adw.ApplicationWindow):
 
 		def finish(p, res):
 			try:
-				_, _, err = p.communicate_utf8_finish(res)
+				_out, _err, err = p.communicate_utf8_finish(res)
 			except GLib.Error as e:
 				err = e.message
 			ok = p.get_if_exited() and p.get_exit_status() == 0
@@ -540,7 +541,7 @@ class Window(Adw.ApplicationWindow):
 			self.toast(_("Add a face first"))
 		self.run_helper(["pam", target, "on" if row.get_active() else "off"])
 
-	def _on_advanced(self, *_):
+	def _on_advanced(self, *_args):
 		if self._loading:
 			return
 		if self._adv_timer:
@@ -557,7 +558,7 @@ class Window(Adw.ApplicationWindow):
 			"core.detection_notice=%s" % ("true" if self.notice_row.get_active() else "false")])
 		return False
 
-	def _on_add(self, *_):
+	def _on_add(self, *_args):
 		n = len(self.models) + 1
 		EnrollDialog(self, _("Face %d") % n if self.models else _("My face")).present(self)
 
@@ -624,7 +625,7 @@ class Window(Adw.ApplicationWindow):
 		d.connect("response", resp)
 		d.present(self)
 
-	def _on_test(self, *_):
+	def _on_test(self, *_args):
 		TestDialog(read_models(), self.certainty_row.get_value()).present(self)
 
 

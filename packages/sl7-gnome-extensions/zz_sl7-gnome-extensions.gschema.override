@@ -1,0 +1,6 @@
+# Installed by sl7-gnome-extensions: enabled for every user by default
+# (users can still turn them off in the Extensions app).
+# Overrides are applied in file name order and the last one wins: zz_ comes after Fedora's
+# org.gnome.shell.gschema.override, whose own extension (background-logo) is kept here.
+[org.gnome.shell]
+enabled-extensions=['background-logo@fedorahosted.org', 'precise-battery@sl7-fedora', 'lock-screen-delay@sl7-fedora']

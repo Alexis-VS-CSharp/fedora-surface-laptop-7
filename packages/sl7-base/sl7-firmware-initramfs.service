@@ -1,0 +1,18 @@
+[Unit]
+Description=Put the Surface Laptop 7 firmware in the initramfs
+Documentation=https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7
+# queued by sl7-firmware --boot; also runs at the next boots until it has succeeded
+ConditionPathExists=/var/lib/sl7-firmware/initramfs-pending
+ConditionKernelCommandLine=!rd.live.image
+After=sl7-firmware.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dracut -f --regenerate-all
+ExecStartPost=/usr/bin/rm -f /var/lib/sl7-firmware/initramfs-pending
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

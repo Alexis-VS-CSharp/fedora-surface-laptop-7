@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# sl7-bt-address: fallback for a WCN7850 Bluetooth controller left "unconfigured" (no
+# valid BD address: the kernel then waits for one from userspace and bluetoothd does not
+# see the controller). The Surface Laptop 7 normally reports its own address: then this
+# does nothing (observed without one in the live session, 2026-12-17). Otherwise it sets a stable address derived from the machine's SMBIOS
+# UUID (same address at every boot, live session included), locally administered.
+set -u
+for _ in $(seq 1 20); do
+	[ -e /sys/class/bluetooth/hci0 ] && break
+	sleep 0.5
+done
+[ -e /sys/class/bluetooth/hci0 ] || exit 0
+cfg=$(timeout 5 btmgmt --index 0 config 2>&1) || true
+if ! grep -q "missing options:.*public-address" <<<"$cfg"; then
+	echo "hci0 has its own address: nothing to do"
+	exit 0
+fi
+id=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || cat /etc/machine-id)
+h=$(printf 'sl7-bt-%s' "$id" | sha256sum | cut -c1-12)
+# first byte: locally administered (bit 1), unicast (bit 0 cleared)
+b0=$(printf '%02X' $(( (0x${h:0:2} & 0xFC) | 0x02 )))
+addr="$b0:${h:2:2}:${h:4:2}:${h:6:2}:${h:8:2}:${h:10:2}"
+addr=${addr^^}
+echo "hci0 unconfigured (no BD address): setting $addr"
+timeout 10 btmgmt --index 0 public-addr "$addr"

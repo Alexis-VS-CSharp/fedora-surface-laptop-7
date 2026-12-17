@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # sl7-keeper: after a dnf transaction, puts the SL7 patches back on the Fedora packages we
-# modify (GNOME Settings face unlock row, GNOME Boxes on aarch64...).
+# modify (GNOME Settings face unlock row, GNOME Boxes on aarch64, libcamera...).
 #
 # Each directory /usr/share/sl7-keeper/patched/<source-package>/ holds *.patch files.
 # When Fedora updates <source-package>, sl7-keeper downloads the new Fedora source package,
@@ -31,6 +31,14 @@ notify() { # urgency title text: every graphical session
 		runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
 			notify-send -a "SL7" -i system-software-update-symbolic -u "$1" "$2" "$3" 2>/dev/null || true
 	done
+}
+
+NET=
+network_ready() { # asked once per run, only when something has to be downloaded
+	if [ -z "$NET" ]; then
+		if nm-online -q -t 300; then NET=yes; else NET=no; fi
+	fi
+	[ $NET = yes ]
 }
 
 as_builder() { runuser -u "$BUILDER" -- "$@"; }
@@ -72,6 +80,7 @@ rebuild() { # source-package-name
 	V=${VR%%-*}; R=${VR#*-}; BASE=$(sed -E 's/\.fc[0-9]+$//' <<<"$R"); NEWR="$BASE.sl7.1"
 	[ -e "$STATE/failed-$name-$V-$BASE" ] && return 0
 	if [ $CHECK = 1 ]; then log "to do: rebuild $name $VR as $V-$NEWR"; return 0; fi
+	network_ready || { log "$name $VR to rebuild, but no network: next boot or dnf transaction"; return 0; }
 	patches=$(cd "$pdir" && ls ./*.patch | sed 's|^\./||')
 	subs=$(rpm -qa --qf '%{NAME} %{SOURCERPM}\n' | awk -v s="$name-$VR.src.rpm" '$2 == s {print $1}' | sort -u)
 	notify low "SL7" "Fedora updated $name ($V): re-applying the SL7 changes in the background…"
@@ -81,7 +90,7 @@ rebuild() { # source-package-name
 	(
 		set -e
 		ls "$TOP"/SRPM/*.src.rpm >/dev/null 2>&1 \
-			|| as_builder dnf download -q --source --repo=fedora --repo=updates --destdir "$TOP/SRPM" "$name-$VR"
+			|| as_builder dnf download -q --source --repo=fedora --repo=updates --destdir "$TOP/SRPM" "$name-$VR" || exit 4
 		SRPMF=$(ls "$TOP"/SRPM/*.src.rpm | head -1)
 		rpm -K "$SRPMF" >/dev/null        # Fedora signature
 		cd "$TOP/SOURCES" && as_builder sh -c "rpm2cpio '$SRPMF' | cpio -idmu --quiet"
@@ -108,6 +117,8 @@ rebuild() { # source-package-name
 		notify low "SL7" "$name $V: SL7 changes re-applied."
 		return 0
 	fi
+	# download failure: not a patch problem, try again next time
+	[ $rc = 4 ] && { log "$name $VR: source package not downloaded, will retry"; return 0; }
 	mkdir -p "$STATE"; echo "rc=$rc" > "$STATE/failed-$name-$V-$BASE"
 	local why="the build failed (log: $TOP/build.log)"
 	[ $rc = 3 ] && why="the SL7 patches no longer apply to $V (log: $TOP/prep.log)"

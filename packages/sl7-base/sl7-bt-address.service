@@ -1,0 +1,14 @@
+[Unit]
+Description=Give the Surface Laptop 7 Bluetooth controller an address if it has none
+Documentation=https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7
+ConditionFirmware=|device-tree-compatible(microsoft,romulus13)
+ConditionFirmware=|device-tree-compatible(microsoft,romulus15)
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/sl7-bt-address
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=bluetooth.target multi-user.target

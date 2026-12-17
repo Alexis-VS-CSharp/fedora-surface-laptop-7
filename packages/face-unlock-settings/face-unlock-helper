@@ -151,7 +151,15 @@ def pam(target, state):
 	if state not in ("on", "off"):
 		die("on|off attendu")
 	path = {"sudo": PAM_SUDO, "gdm": PAM_GDM}.get(target) or die("cible inconnue")
-	with open(path) as f:
+	src = path
+	if not os.path.exists(path):
+		# PAM files shipped in the vendor dir (GDM >= 49): /etc/pam.d/<name> overrides it
+		src = os.path.join("/usr/lib/pam.d", os.path.basename(path))
+		if not os.path.exists(src):
+			die("introuvable : %s (ni dans /usr/lib/pam.d)" % path)
+		if state == "off":
+			return
+	with open(src) as f:
 		lines = f.readlines()
 	lines = [l for l in lines if not HOWDY_LINE.match(l)]
 	if state == "on":
@@ -163,6 +171,11 @@ def pam(target, state):
 			if idx is None:
 				die("ligne gdm-password-auth-substack introuvable dans " + path)
 			lines.insert(idx, GDM_LINE)
+	vendor = os.path.join("/usr/lib/pam.d", os.path.basename(path))
+	if state == "off" and os.path.exists(vendor) and open(vendor).read() == "".join(lines):
+		# back to the vendor file: drop our /etc override so PAM updates reach it again
+		os.unlink(path)
+		return
 	backup_once(path)
 	write_atomic(path, "".join(lines))
 

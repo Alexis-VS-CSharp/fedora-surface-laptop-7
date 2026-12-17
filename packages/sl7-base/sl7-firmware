@@ -12,23 +12,34 @@ Copies, from the Windows driver store, the newest version of:
 to /usr/lib/firmware/updates/qcom/x1e80100/microsoft[/Romulus], then extracts
 the IR camera firmware patch (sl7-ir-firmware) and the sensor configuration
 (sl7-sensors setup) when those tools are installed, and rebuilds the
-initramfs. Without --windows, the NTFS partitions are mounted read-only one
-after the other until a Windows installation is found.
+initramfs. Without --windows, the NTFS partitions, then the FAT/exFAT ones, are mounted
+read-only one after the other until the firmware is found.
 
-If Windows is encrypted with BitLocker, run copy-sl7-firmware.ps1 (in
-/usr/share/sl7-base) in Windows to copy the needed files to a USB stick, then
-use --windows with the stick's mount point.
+If Windows is encrypted with BitLocker, run copy-sl7-firmware.cmd in Windows
+(copy-sl7-firmware.ps1, also in /usr/share/sl7-base): it copies the needed files
+to <stick>/sl7-firmware. With the stick plugged in, sl7-firmware (and
+sl7-firmware.service at boot) finds them by itself, Ventoy sticks included;
+or give --windows /run/media/$USER/<stick>.
 """
 import argparse
 import glob
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 STORE = "Windows/System32/DriverStore/FileRepository"
 DEST = "/usr/lib/firmware/updates/qcom/x1e80100/microsoft"
+STATE = "/var/lib/sl7-firmware"
+DONE = STATE + "/done"                       # sl7-firmware.service: ConditionPathExists=!
+INITRAMFS_PENDING = STATE + "/initramfs-pending"  # sl7-firmware-initramfs.service
+RUNDIR = "/run/sl7-firmware"                 # temporary mount points
+# not in every Windows image (other SoC variants): a warning, the run still counts as done
+OPTIONAL = {"qcdxkmsucpurwa.mbn", "qcav1e8380.mbn", "qcvss8380_pa.mbn"}
+# what is mounted or mapped, undone at exit, on error or on SIGTERM (service timeout)
+CLEANUP = []
 FILES = [
 	# ADSP: only the Surface package (surfacepro_ext_adsp8380) has the right ones
 	("qcadsp8380.mbn", "surface"), ("adsp_dtbs.elf", "surface"), ("adspr.jsn", "surface"),
@@ -39,29 +50,106 @@ FILES = [
 ]
 
 
+def run(cmd, timeout=30, **kw):
+	"""subprocess.run with a timeout: no step may hang the boot."""
+	try:
+		return subprocess.run(cmd, timeout=timeout, **kw)
+	except subprocess.TimeoutExpired:
+		print("  timeout (%d s): %s" % (timeout, " ".join(cmd)))
+		return subprocess.CompletedProcess(cmd, 124, "", "")
+
+
+def cleanup():
+	while CLEANUP:
+		cmd = CLEANUP.pop()
+		if run(cmd, timeout=20, capture_output=True).returncode and cmd[0] == "umount":
+			run(["umount", "-l", cmd[-1]], timeout=10, capture_output=True)
+
+
+def on_signal(signum, frame):
+	raise SystemExit(128 + signum)
+
+
+def clean_stale():
+	"""Mounts and mappings left by a run that was killed (SIGKILL, power off)."""
+	with open("/proc/mounts") as f:
+		mnts = [l.split()[1] for l in f]
+	for m in reversed(mnts):
+		if os.path.basename(m).startswith("sl7-fw-") and os.path.dirname(m) in (RUNDIR, "/tmp"):
+			run(["umount", "-l", m], timeout=10, capture_output=True)
+			try:
+				os.rmdir(m)
+			except OSError:
+				pass
+	for dm in glob.glob("/dev/mapper/sl7-fw-*"):
+		run(["dmsetup", "remove", "--force", os.path.basename(dm)], timeout=10, capture_output=True)
+
+
+def has_store(root):
+	"""A Windows partition, or a stick filled by copy-sl7-firmware.ps1 (in sl7-firmware/ or at its root)."""
+	for r in (os.path.join(root, "sl7-firmware"), root):
+		if os.path.isdir(os.path.join(r, STORE)):
+			return r
+	return None
+
+
+def mount_ro(dev, fstype):
+	"""Mount dev read-only on a temporary directory (undo commands pushed on CLEANUP).
+	A partition held by device-mapper (the Ventoy data partition, while the live ISO it
+	contains is in use) is mounted through a read-only linear mapping of its own."""
+	os.makedirs(RUNDIR, exist_ok=True)
+	mnt = tempfile.mkdtemp(prefix="sl7-fw-", dir=RUNDIR)
+	CLEANUP.append(["rmdir", mnt])
+	fs = {"ntfs": "ntfs3"}.get(fstype, fstype)
+	if run(["mount", "-t", fs, "-o", "ro", dev, mnt], capture_output=True).returncode == 0:
+		CLEANUP.append(["umount", mnt])
+		return mnt
+	name = os.path.basename(os.path.realpath(dev))
+	holders = "/sys/class/block/%s/holders" % name
+	if os.path.isdir(holders) and os.listdir(holders):
+		sectors = open("/sys/class/block/%s/size" % name).read().strip()
+		dm = "sl7-fw-" + name
+		if run(["dmsetup", "create", dm, "--readonly", "--table",
+				"0 %s linear %s 0" % (sectors, dev)], capture_output=True).returncode == 0:
+			CLEANUP.append(["dmsetup", "remove", dm])
+			run(["udevadm", "settle", "--timeout=10"], timeout=15)
+			if run(["mount", "-t", fs, "-o", "ro", "/dev/mapper/" + dm, mnt],
+					capture_output=True).returncode == 0:
+				CLEANUP.append(["umount", mnt])
+				return mnt
+	cleanup()
+	return None
+
+
 def find_windows(quiet=False):
+	"""Return the store root. Looks in what is mounted, then in the NTFS partitions
+	(Windows itself), then in FAT/exFAT/NTFS partitions of USB sticks."""
 	with open("/proc/mounts") as f:
 		for line in f:
-			mnt = line.split()[1].replace("\\040", " ")
-			if os.path.isdir(os.path.join(mnt, STORE)):
-				return mnt, False
-	out = subprocess.run(["lsblk", "-rno", "PATH,FSTYPE"], capture_output=True, text=True).stdout
-	for line in out.splitlines():
-		path, _, fstype = line.partition(" ")
-		if fstype != "ntfs":
+			r = has_store(line.split()[1].replace("\\040", " "))
+			if r:
+				return r
+	out = run(["lsblk", "-rpno", "PATH,FSTYPE,MOUNTPOINT"], timeout=15, capture_output=True, text=True).stdout or ""
+	parts = [(l.split(" ") + ["", ""])[:3] for l in out.splitlines()]
+	parts = [(p, t) for p, t, m in parts if t in ("ntfs", "vfat", "exfat") and not m]
+	parts.sort(key=lambda pt: pt[1] != "ntfs")
+	for dev, fstype in parts:
+		mnt = mount_ro(dev, fstype)
+		if not mnt:
 			continue
-		mnt = tempfile.mkdtemp(prefix="sl7-win-")
-		if subprocess.run(["mount", "-t", "ntfs3", "-o", "ro", path, mnt],
-				capture_output=True).returncode == 0:
-			if os.path.isdir(os.path.join(mnt, STORE)):
-				return mnt, True
-			subprocess.run(["umount", mnt])
-		os.rmdir(mnt)
+		r = has_store(mnt)
+		if r:
+			if not quiet:
+				print("Firmware source: %s (%s)" % (dev, fstype))
+			return r
+		cleanup()
 	if quiet:
-		return None, False
-	sys.exit("No readable Windows installation found. If Windows is encrypted with BitLocker,\n"
-		"run /usr/share/sl7-base/copy-sl7-firmware.ps1 in Windows to copy the firmware to a\n"
-		"USB stick, then: sudo sl7-firmware --windows /run/media/$USER/<stick>")
+		return None
+	locked = "BitLocker" in out
+	sys.exit("No readable Windows installation and no USB stick with the firmware found."
+		+ ("\nThe Windows partition is encrypted with BitLocker." if locked else "")
+		+ "\nIn Windows, run copy-sl7-firmware.cmd (copy-sl7-firmware.ps1, also in /usr/share/sl7-base)\n"
+		"to copy the firmware to a USB stick, plug it in here and run: sudo sl7-firmware")
 
 
 def newest(store, name, must):
@@ -71,14 +159,106 @@ def newest(store, name, must):
 	return max(hits, key=os.path.getmtime) if hits else None
 
 
+def sensors_setup(mnt, boot):
+	"""Extract the sensor configuration. 'sl7-sensors setup' ends with a blocking
+	'systemctl restart sl7-sensors.service', and sl7-sensors.service is ordered after
+	sl7-firmware.service: from the boot service that waits for itself until the
+	timeout. At boot, extract only (SL7_SENSORS_STATE set to the default state dir skips
+	the activation) and queue the restarts without waiting."""
+	if not boot:
+		run(["sl7-sensors", "setup", mnt], timeout=120)
+		return
+	env = dict(os.environ, SL7_SENSORS_STATE="/var/lib/sl7-sensors")
+	if run(["sl7-sensors", "setup", mnt], timeout=60, env=env).returncode == 0:
+		run(["systemd-tmpfiles", "--create", "sl7-sensors.conf"], timeout=15)
+		# Without the ADSP FastRPC node (ADSP kept from UEFI, booted from USB-C…)
+		# adsprpcd only fail-loops into start-limit-hit: restart_sensors() or the
+		# udev rule start the services once the node exists.
+		if glob.glob("/dev/fastrpc-adsp*"):
+			run(["systemctl", "--no-block", "restart",
+				"sl7-sensors.service", "sl7-sensor-proxy.service"], timeout=15)
+
+
+def copy_atomic(src, dst):
+	"""A run killed in the middle never leaves a truncated firmware file."""
+	tmp = dst + ".sl7-tmp"
+	shutil.copyfile(src, tmp)
+	os.replace(tmp, dst)
+
+
+def touch(path):
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	open(path, "w").close()
+
+
+def rp_write(rp, value):
+	"""Write a remoteproc state in a child process: a stuck write cannot block the boot."""
+	r = run(["sh", "-c", 'echo %s > "$1"/state' % value, "sh", rp], timeout=30, capture_output=True, text=True)
+	if r.returncode:
+		print("  %s %s: %s" % (os.path.basename(rp), value, (r.stderr or "failed").strip()))
+	return r.returncode == 0
+
+
 def start_dsps():
-	"""The DSPs failed to start earlier in this boot for lack of firmware: start them now."""
-	for rp in glob.glob("/sys/class/remoteproc/remoteproc*"):
+	"""The DSPs could not use their firmware earlier in this boot (copied too late): start
+	the ones that are offline. An ADSP kept from UEFI ("attached", no audio) is left alone:
+	TrustZone refuses to stop it (-22), and the kernel has already closed its channels by
+	then, so battery, charger and USB-C would be lost until the next boot.
+	True if the ADSP was started."""
+	started = False
+	for rp in sorted(glob.glob("/sys/class/remoteproc/remoteproc*")):
 		try:
-			if open(rp + "/state").read().strip() == "offline":
-				open(rp + "/state", "w").write("start")
+			name = open(rp + "/name").read().strip()
+			state = open(rp + "/state").read().strip()
 		except OSError as e:
 			print("  %s: %s" % (os.path.basename(rp), e))
+			continue
+		if state == "offline":
+			# the sensors are on the ADSP: the CDSP alone does not count
+			started |= rp_write(rp, "start") and name == "adsp"
+		elif state == "attached" and name == "adsp":
+			print("  ADSP kept as started by UEFI: battery and USB-C work, sound and sensors "
+				"need a reboot of the installed system")
+	return started
+
+
+def reprobe_ir_camera():
+	"""The VD55G0 IR camera driver failed (-ENOENT) if it probed before its firmware
+	patch was there, and the RGB camera waits for it (one CAMSS notifier): probe again."""
+	done = False
+	for dev in glob.glob("/sys/bus/i2c/devices/*"):
+		try:
+			compat = open(dev + "/of_node/compatible", "rb").read()
+		except OSError:
+			continue
+		if b"vd55g0" in compat and not os.path.exists(dev + "/driver"):
+			try:
+				with open("/sys/bus/i2c/drivers_probe", "w") as f:
+					f.write(os.path.basename(dev))
+				bound = os.path.exists(dev + "/driver")
+				print("  IR camera probed again (%s): %s" % (os.path.basename(dev),
+					"driver bound" if bound else "still unbound, see dmesg"))
+				done = True
+			except OSError as e:
+				print("  IR camera probe %s: %s" % (os.path.basename(dev), e))
+	return done
+
+
+def restart_sensors():
+	"""After an ADSP (re)start: wait for its FastRPC node, then (re)start the sensor
+	services. Without the node nothing is restarted: adsprpcd would only fail-loop into
+	start-limit-hit."""
+	for _ in range(30):
+		if glob.glob("/dev/fastrpc-adsp*"):
+			break
+		run(["sleep", "0.5"], timeout=5)
+	else:
+		print("  no /dev/fastrpc-adsp: sensor services not started")
+		return
+	run(["systemctl", "reset-failed", "sl7-sensors.service", "sl7-sensor-proxy.service"],
+		timeout=15, capture_output=True)
+	run(["systemctl", "--no-block", "restart",
+		"sl7-sensors.service", "sl7-sensor-proxy.service"], timeout=15, capture_output=True)
 
 
 def main():
@@ -86,20 +266,24 @@ def main():
 	ap.add_argument("--windows", help="mount point of the Windows partition")
 	ap.add_argument("--no-initramfs", action="store_true", help="do not rebuild the initramfs")
 	ap.add_argument("--boot", action="store_true",
-		help="boot-time mode (sl7-firmware.service): quiet if Windows is absent, start the DSPs")
+		help="boot-time mode (sl7-firmware.service): quiet if Windows is absent, start the "
+		"DSPs, initramfs rebuilt afterwards by sl7-firmware-initramfs.service")
 	a = ap.parse_args()
 	if os.geteuid() != 0:
 		sys.exit("run as root: sudo sl7-firmware")
-	if a.windows:
-		mnt, mounted = a.windows, False
-	else:
-		mnt, mounted = find_windows(quiet=a.boot)
-		if mnt is None:
-			print("No readable Windows installation found (BitLocker?): see 'sl7-firmware --help'.")
-			sys.exit(0)
-	store = os.path.join(mnt, STORE)
+	for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+		signal.signal(sig, on_signal)
 	missing = []
 	try:
+		clean_stale()
+		if a.windows:
+			mnt = has_store(a.windows) or a.windows
+		else:
+			mnt = find_windows(quiet=a.boot)
+			if mnt is None:
+				print("No readable Windows installation and no USB stick with the firmware: see 'sl7-firmware --help'.")
+				sys.exit(0)
+		store = os.path.join(mnt, STORE)
 		for name, must in FILES:
 			src = newest(store, name, must)
 			if not src:
@@ -107,26 +291,41 @@ def main():
 				continue
 			for d in (DEST, os.path.join(DEST, "Romulus")):
 				os.makedirs(d, exist_ok=True)
-				shutil.copyfile(src, os.path.join(d, name))
+				copy_atomic(src, os.path.join(d, name))
 			print("  %-20s <- %s" % (name, os.path.relpath(src, store)))
 		if shutil.which("sl7-ir-firmware"):
-			subprocess.run(["sl7-ir-firmware", "--windows", mnt])
+			run(["sl7-ir-firmware", "--windows", mnt], timeout=60)
 		if shutil.which("sl7-sensors"):
-			subprocess.run(["sl7-sensors", "setup", mnt])
+			sensors_setup(mnt, a.boot)
 	finally:
-		if mounted:
-			subprocess.run(["umount", mnt])
-			os.rmdir(mnt)
+		cleanup()
+	ir = reprobe_ir_camera()
 	if a.boot:
-		start_dsps()
+		if start_dsps() and shutil.which("sl7-sensors"):
+			restart_sensors()
+	elif ir:
+		print("IR camera probed again: restart PipeWire in your session "
+			"(systemctl --user restart wireplumber) or log out and in.")
+	required = [m for m in missing if m not in OPTIONAL]
 	if missing:
 		print("WARNING: not found in Windows: " + ", ".join(missing))
 	live = "rd.live.image" in open("/proc/cmdline").read()
 	if not a.no_initramfs and not live:
-		print("Rebuilding the initramfs…")
-		subprocess.run(["dracut", "-f", "--regenerate-all"])
-	print("Done. Reboot to use the firmware (GPU acceleration, sound, battery, IR camera).")
-	sys.exit(1 if missing else 0)
+		touch(INITRAMFS_PENDING)
+		if a.boot:
+			# dracut takes minutes: not in the boot path (sl7-firmware-initramfs.service
+			# also runs at the next boots until it has succeeded)
+			print("Initramfs rebuild queued (sl7-firmware-initramfs.service).")
+			run(["systemctl", "--no-block", "start", "sl7-firmware-initramfs.service"], timeout=15)
+		else:
+			print("Rebuilding the initramfs…")
+			if run(["dracut", "-f", "--regenerate-all"], timeout=1800).returncode == 0:
+				os.unlink(INITRAMFS_PENDING)
+	if required:
+		sys.exit(1)
+	# last step: an interrupted run is done again at the next boot
+	touch(DONE)
+	print("Done. If sound, the battery level or a camera is still missing, reboot.")
 
 
 if __name__ == "__main__":

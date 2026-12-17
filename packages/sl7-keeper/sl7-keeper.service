@@ -1,7 +1,7 @@
 [Unit]
 Description=Re-apply the SL7 patches after a Fedora update
-After=network-online.target
-Wants=network-online.target
+# no network-online.target here: it would be pulled into every boot and delay the login
+# screen; the script waits for the network itself, only when there is work to do
 # during an offline update, wait for the next normal boot
 ConditionPathExists=!/system-update
 

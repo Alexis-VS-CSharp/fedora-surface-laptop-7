@@ -20,8 +20,20 @@ STAMP = "/var/lib/howdy-sl7/configured"
 
 
 def howdy_dir():
-	d = os.path.join(sysconfig.get_paths()["purelib"], "howdy")
-	return d if os.path.isdir(os.path.join(d, "recorders")) else None
+	# Fedora's default sysconfig scheme (posix_prefix) points at /usr/local: Howdy,
+	# an RPM, is in /usr/lib/python3.X/site-packages. Look in every site directory.
+	dirs = [p for p in sys.path if p.endswith("-packages")]
+	for scheme in ("rpm_prefix", None):
+		try:
+			paths = sysconfig.get_paths(scheme) if scheme else sysconfig.get_paths()
+		except KeyError:
+			continue
+		dirs += [paths["purelib"], paths["platlib"]]
+	for p in dirs:
+		d = os.path.join(p, "howdy")
+		if os.path.isdir(os.path.join(d, "recorders")):
+			return d
+	return None
 
 
 def patch_video_capture(path):

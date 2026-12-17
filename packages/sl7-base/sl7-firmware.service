@@ -3,15 +3,21 @@ Description=Copy the Surface Laptop 7 firmware from the Windows partition
 Documentation=https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7
 ConditionFirmware=|device-tree-compatible(microsoft,romulus13)
 ConditionFirmware=|device-tree-compatible(microsoft,romulus15)
-ConditionPathExists=!/usr/lib/firmware/updates/qcom/x1e80100/microsoft/Romulus/qcadsp8380.mbn
+# written by sl7-firmware as its very last step: a run that was interrupted (timeout,
+# power off) is done again at the next boot
+ConditionPathExists=!/var/lib/sl7-firmware/done
 DefaultDependencies=no
 After=local-fs.target systemd-udevd.service systemd-udev-settle.service
-Before=display-manager.service sl7-sensors.service
+# sl7-firmware never waits for these units (systemctl --no-block): no ordering cycle
+Before=display-manager.service sl7-sensors.service sl7-sensor-proxy.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/sl7-firmware --boot
-TimeoutStartSec=5min
+# every step has its own timeout; on SIGTERM the script unmounts what it mounted
+TimeoutStartSec=90s
+KillMode=mixed
+TimeoutStopSec=30s
 
 [Install]
 WantedBy=multi-user.target

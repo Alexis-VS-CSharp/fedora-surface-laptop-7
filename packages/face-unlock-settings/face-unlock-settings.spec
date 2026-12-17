@@ -1,6 +1,6 @@
 Name:           face-unlock-settings
 Version:        1.0
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Graphical settings for Howdy face recognition
 License:        MIT
 BuildArch:      noarch
@@ -35,6 +35,12 @@ msgfmt -o %{buildroot}%{_datadir}/locale/fr/LC_MESSAGES/face-unlock-settings.mo 
 %{_datadir}/applications/org.sl7.FaceUnlock.desktop
 
 %changelog
+* Tue Dec 15 2026 SL7 Fedora <sl7-fedora@localhost> - 1.0-3
+- "Add a face" no longer crashes: handler arguments shadowed gettext's _()
+- Error toasts show their text (markup-escaped; a traceback left them empty)
+- Helper: GDM 49+ ships its PAM files in /usr/lib/pam.d: edit a copy in /etc/pam.d,
+  and remove that copy when it becomes identical to the vendor file again
+
 * Sun Dec 13 2026 SL7 Fedora <sl7-fedora@localhost> - 1.0-2
 - English interface with French translation
 

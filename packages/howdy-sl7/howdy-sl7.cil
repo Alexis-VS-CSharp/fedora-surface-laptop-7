@@ -1,0 +1,3 @@
+; The VD55G0 reader runs v4l2-ctl --stream-mmap: the GNOME lock and login screens (xdm_t)
+; need "map" on video devices (the targeted policy already allows the rest).
+(allow xdm_t v4l_device_t (chr_file (map)))
