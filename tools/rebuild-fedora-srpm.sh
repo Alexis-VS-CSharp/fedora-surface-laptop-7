@@ -35,7 +35,7 @@ s, _ = re.subn(r"(?m)^%changelog$", "%%changelog\n* %s SL7 Fedora - %s-%s\n- SL7
 	% (time.strftime("%a %b %d %Y"), ver, rel, ", ".join(patches)), s, count=1)
 open(path, "w").write(s)
 EOF
-if ! rpmbuild -bb --nocheck --define "_topdir $TOP" "$SPEC" > "$TOP/build.log" 2>&1; then
+if ! rpmbuild -bb --nocheck --define "_topdir $TOP" --define "_buildhost sl7-fedora" "$SPEC" > "$TOP/build.log" 2>&1; then
 	tail -20 "$TOP/build.log"
 	echo "failed, log: $TOP/build.log (missing deps? sudo dnf builddep $SPEC)"
 	exit 1

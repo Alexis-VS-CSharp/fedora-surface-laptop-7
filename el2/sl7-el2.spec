@@ -1,5 +1,5 @@
 # Binary package: slbounce.efi and qebspilaa64.efi are built by build-el2-efi.sh
-# into %{_sourcedir}/efi before rpmbuild.
+# into %%{_sourcedir}/efi before rpmbuild.
 Name:           sl7-el2
 Version:        1.0
 Release:        1%{?dist}
@@ -29,9 +29,9 @@ battery DSPs. Experimental: your normal boot entry is never modified.
 %install
 install -D -m755 %{SOURCE0} %{buildroot}%{_bindir}/sl7-el2
 install -D -m755 %{SOURCE1} %{buildroot}%{_prefix}/lib/kernel/install.d/95-sl7-el2.install
-install -D -m644 %{SOURCE2} %{buildroot}%{_prefix}/lib/sl7-el2/slbounce.efi
-install -D -m644 %{SOURCE3} %{buildroot}%{_prefix}/lib/sl7-el2/qebspilaa64.efi
-install -D -m644 %{SOURCE4} %{buildroot}%{_prefix}/lib/sl7-el2/sltest.efi
+install -D -m644 %{_sourcedir}/efi/slbounce.efi %{buildroot}%{_prefix}/lib/sl7-el2/slbounce.efi
+install -D -m644 %{_sourcedir}/efi/qebspilaa64.efi %{buildroot}%{_prefix}/lib/sl7-el2/qebspilaa64.efi
+install -D -m644 %{_sourcedir}/efi/sltest.efi %{buildroot}%{_prefix}/lib/sl7-el2/sltest.efi
 
 %preun
 if [ $1 -eq 0 ] && [ -f /etc/sl7-el2/enabled ]; then
