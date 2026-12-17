@@ -1,0 +1,95 @@
+From 222076487a5ce828bdcda4a7f5886109eded40d9 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Mon, 14 Dec 2026 18:51:03 +0100
+Subject: [PATCH] remoteproc: qcom_q6v5_pas: x1e80100: attach to the UEFI ADSP
+ at EL1 when the firmware is missing
+
+Since the previous patch, EL1 boots always reload the ADSP with the HLOS
+firmware. On live media (the Microsoft firmware cannot be redistributed)
+or before it is extracted, request_firmware fails with -ENOENT and the
+ADSP stays off, so pmic_glink never comes up: no battery and no USB-C
+orientation switching, and a USB stick plugged in the wrong orientation
+is never seen, leaving dracut waiting for the live root.
+
+At EL1, if the ADSP firmware cannot be found, attach to the image UEFI
+left running instead (pmic_glink works, no audio). The CDSP is not
+affected.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 31 +++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 3bb5615fa..dc4429b22 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -68,6 +68,7 @@ struct qcom_pas_data {
+ 	int region_assign_vmid;
+ 	bool early_boot;
+ 	bool early_boot_el2_only;
++	bool attach_without_fw;
+ 	bool needs_tzmem;
+ };
+ 
+@@ -819,8 +820,11 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
+ 	}
+ }
+ 
+-static bool qcom_pas_may_attach(const struct qcom_pas_data *desc)
++static bool qcom_pas_may_attach(const struct qcom_pas_data *desc,
++				 struct device *dev, const char *fw_name)
+ {
++	const struct firmware *fw;
++
+ 	if (!desc->early_boot_el2_only)
+ 		return true;
+ #ifdef CONFIG_ARM64
+@@ -830,10 +834,26 @@ static bool qcom_pas_may_attach(const struct qcom_pas_data *desc)
+ 	 * attaching to the UEFI image gives no audio and fails for the CDSP.
+ 	 * Only at EL2, where TrustZone refuses PAS, attach instead.
+ 	 */
+-	return is_kernel_in_hyp_mode();
+-#else
+-	return false;
++	if (is_kernel_in_hyp_mode())
++		return true;
+ #endif
++	if (!desc->attach_without_fw)
++		return false;
++	/*
++	 * Without the HLOS firmware (live media, firmware not extracted yet,
++	 * or not in the initramfs) a reload fails with -ENOENT and the DSP
++	 * stays off. On x1e80100 the ADSP runs pmic_glink: battery, charging
++	 * and the USB-C orientation/retimer switching. Keep the UEFI image
++	 * instead, so USB-C works in both orientations (and USB boot media
++	 * are found) even without audio.
++	 */
++	if (!firmware_request_nowarn(&fw, fw_name, dev)) {
++		release_firmware(fw);
++		return false;
++	}
++	dev_info(dev, "%s not found, attaching to the DSP started by UEFI (no audio)\n",
++		 fw_name);
++	return true;
+ }
+ 
+ static int qcom_pas_probe(struct platform_device *pdev)
+@@ -946,7 +966,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	if (pas->dtb_pas_id)
+ 		pas->dtb_pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
+ 
+-	if (desc->early_boot && qcom_pas_may_attach(desc))
++	if (desc->early_boot && qcom_pas_may_attach(desc, &pdev->dev, fw_name))
+ 		pas->rproc->state = RPROC_DETACHED;
+ 
+ 	ret = rproc_add(rproc);
+@@ -1271,6 +1291,7 @@ static const struct qcom_pas_data x1e80100_adsp_resource = {
+ 	.auto_boot = true,
+ 	.early_boot = true,
+ 	.early_boot_el2_only = true,
++	.attach_without_fw = true,
+ 	.proxy_pd_names = (char*[]){
+ 		"lcx",
+ 		"lmx",
+-- 
+2.56.1
+

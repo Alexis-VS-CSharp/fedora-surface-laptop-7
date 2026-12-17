@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sl7-fedora <sl7-fedora@localhost>
+Date: Sun, 13 Dec 2026 21:05:23 +0100
+Subject: [PATCH 16/16] remoteproc: qcom_q6v5_pas: x1e80100: attach to the ADSP/CDSP
+ only at EL2
+
+UEFI leaves the ADSP and CDSP running at EL1 too, so the ready interrupt
+is asserted and the attach path was taken on normal EL1 boots: the ADSP
+kept the UEFI image (no audio) and the CDSP failed with -EINVAL instead
+of falling back to a normal start. Attach only when the kernel runs at
+EL2, where TrustZone refuses the PAS service; at EL1 load the HLOS
+firmware as before.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 9df4f1efa..3bb5615fa 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -29,6 +29,10 @@
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
+ 
++#ifdef CONFIG_ARM64
++#include <asm/virt.h>
++#endif
++
+ #include "qcom_common.h"
+ #include "qcom_pil_info.h"
+ #include "qcom_q6v5.h"
+@@ -63,6 +67,7 @@ struct qcom_pas_data {
+ 	bool region_assign_shared;
+ 	int region_assign_vmid;
+ 	bool early_boot;
++	bool early_boot_el2_only;
+ 	bool needs_tzmem;
+ };
+ 
+@@ -814,6 +819,23 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
+ 	}
+ }
+ 
++static bool qcom_pas_may_attach(const struct qcom_pas_data *desc)
++{
++	if (!desc->early_boot_el2_only)
++		return true;
++#ifdef CONFIG_ARM64
++	/*
++	 * UEFI leaves the x1e80100 ADSP/CDSP running at both EL1 and EL2.
++	 * At EL1 the PAS service works, so reload the HLOS firmware as usual;
++	 * attaching to the UEFI image gives no audio and fails for the CDSP.
++	 * Only at EL2, where TrustZone refuses PAS, attach instead.
++	 */
++	return is_kernel_in_hyp_mode();
++#else
++	return false;
++#endif
++}
++
+ static int qcom_pas_probe(struct platform_device *pdev)
+ {
+ 	const struct qcom_pas_data *desc;
+@@ -924,7 +946,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	if (pas->dtb_pas_id)
+ 		pas->dtb_pas_ctx->use_tzmem = desc->needs_tzmem || rproc->has_iommu;
+ 
+-	if (desc->early_boot)
++	if (desc->early_boot && qcom_pas_may_attach(desc))
+ 		pas->rproc->state = RPROC_DETACHED;
+ 
+ 	ret = rproc_add(rproc);
+@@ -1248,6 +1270,7 @@ static const struct qcom_pas_data x1e80100_adsp_resource = {
+ 	.minidump_id = 5,
+ 	.auto_boot = true,
+ 	.early_boot = true,
++	.early_boot_el2_only = true,
+ 	.proxy_pd_names = (char*[]){
+ 		"lcx",
+ 		"lmx",
+@@ -1268,6 +1291,7 @@ static const struct qcom_pas_data x1e80100_cdsp_resource = {
+ 	.minidump_id = 7,
+ 	.auto_boot = true,
+ 	.early_boot = true,
++	.early_boot_el2_only = true,
+ 	.proxy_pd_names = (char*[]){
+ 		"cx",
+ 		"mxc",
+-- 
+2.56.1
+

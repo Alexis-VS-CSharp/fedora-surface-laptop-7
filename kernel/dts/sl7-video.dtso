@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Surface Laptop 7 (both sizes): Iris hardware video decoder.
+ *
+ * Needs the Microsoft-signed firmware copied from Windows by sl7-firmware;
+ * without it the driver loads and opening the decoder fails. EL1 only:
+ * x1-el2.dtso keeps the node disabled.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&iris {
+	firmware-name = "qcom/x1e80100/microsoft/qcvss8380.mbn";
+	status = "okay";
+};
