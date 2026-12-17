@@ -13,10 +13,19 @@ X1E80100). Ce projet fournit :
 - quelques améliorations de GNOME (reconnaissance faciale dans Réglages, icône de batterie
   par paliers de 5 %, écran de verrouillage qui reste visible) ;
 - un mode EL2 **facultatif et expérimental** pour la virtualisation KVM (GNOME Boxes) ;
-- une image ISO live et d'installation.
+- les scripts pour construire une image ISO live et d'installation.
 
-> **État : bêta.** Développé et utilisé au quotidien sur un Surface Laptop 7 **13,8"**
-> (X1E80100). Le modèle 15" reçoit le même noyau et le même device tree, mais n'a pas été testé.
+> [!WARNING]
+> **Ce projet est encore expérimental.** Attendez-vous à des bugs, y compris des plantages :
+> sauvegardez d'abord vos données, gardez Windows installé et ne comptez pas dessus pour un
+> travail important. Aucune garantie, à utiliser à vos risques et périls.
+>
+> - Développé et testé sur un seul Surface Laptop 7 **13,8"** (X1E80100). Le modèle 15"
+>   reçoit le même noyau, mais n'a **pas été testé**.
+> - **Plantage connu :** avec un écran externe branché, le PC peut redémarrer à la sortie de
+>   veille, et le travail non enregistré est perdu. Débranchez l'écran avant la veille.
+> - **Aucune image ISO ni aucun paquet RPM n'est encore publié**, seulement les sources : il
+>   faut pour l'instant [les compiler](#compilation).
 
 ## Matériel (13,8")
 
@@ -31,7 +40,7 @@ X1E80100). Ce projet fournit :
 | Accélération graphique | ✅ | nécessite le firmware du GPU, voir plus bas |
 | USB-C (deux sens, DisplayPort, PD) | ✅ | correctif ps883x inclus |
 | USB-A | ✅ | ne recharge pas les téléphones (sous Windows non plus) |
-| Veille (s2idle) | ✅ | environ 3 %/h |
+| Veille (s2idle) | ⚠️ | consomme environ 3 %/h ; **peut planter au réveil avec un écran externe branché** (en cours d'analyse) |
 | Caméra frontale (OV02C10) | ✅ | |
 | Caméra IR + déverrouillage facial (Howdy) | ✅ | `howdy-sl7` + patch firmware tiré de Windows |
 | Capteur de luminosité, luminosité automatique | ✅ | `sl7-sensors` |
@@ -55,19 +64,28 @@ sudo sl7-firmware --windows /mnt/win   # ou indiquez le point de montage
 Sans ces firmwares, Fedora fonctionne, mais sans accélération graphique, sans son et sans
 niveau de batterie.
 
-**Windows chiffré par BitLocker ?** Linux ne peut pas le lire. Sous Windows, lancez
-[`copy-sl7-firmware.ps1`](packages/sl7-base/copy-sl7-firmware.ps1) (aussi installé dans
-`/usr/share/sl7-base/`) pour copier les ~60 Mo de fichiers nécessaires sur une clé USB :
+**Windows chiffré par BitLocker ?** (Windows 11 active le « Chiffrement de l'appareil » par
+défaut.) Linux ne peut pas le lire : copiez donc les ~60 Mo de fichiers nécessaires sur une clé
+USB depuis Windows. Double-cliquez sur
+[`copy-sl7-firmware.cmd`](packages/sl7-base/copy-sl7-firmware.cmd) (gardez
+[`copy-sl7-firmware.ps1`](packages/sl7-base/copy-sl7-firmware.ps1) à côté), choisissez la clé
+dans la liste et confirmez. Les fichiers vont dans `<clé>\sl7-firmware\`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File copy-sl7-firmware.ps1 E:\
-```
+Démarrez ensuite Fedora avec la clé branchée : `sl7-firmware.service` trouve les fichiers tout
+seul, dans la session live et au premier démarrage du système installé (laissez la clé branchée,
+puis redémarrez une fois de plus). Une clé **Ventoy** peut contenir à la fois l'ISO et le
+firmware ; une clé écrite avec Fedora Media Writer ou `dd` non : utilisez une deuxième clé.
+À la main : `sudo sl7-firmware` (cherche aussi sur les clés) ou
+`sudo sl7-firmware --windows /run/media/$USER/<clé>/sl7-firmware`.
 
-puis sous Fedora : `sudo sl7-firmware --windows /run/media/$USER/<clé>`.
+Dans la session live, l'accélération GPU et la caméra IR marchent tout de suite ; le son
+demande le système installé (le DSP audio tourne déjà sans son firmware quand la clé est lue).
 
 ## Installation
 
 ### Depuis l'ISO
+
+Pas encore publiée : construisez-la d'abord (`./build-all.sh`, puis `sudo iso/build-iso.sh`).
 
 1. Sous Windows : si le disque est chiffré (BitLocker / « Chiffrement de l'appareil »),
    désactivez-le, ou notez votre clé de récupération et copiez d'abord le firmware sur une
@@ -77,6 +95,8 @@ puis sous Fedora : `sudo sl7-firmware --windows /run/media/$USER/<clé>`.
 3. Désactivez le **Secure Boot** : éteignez, maintenez **Volume +** et appuyez sur
    **Marche** → *Security*. `kernel-sl7` n'est pas signé par Fedora.
 4. Écrivez l'ISO sur une clé USB (Fedora Media Writer, `dd`).
+   Avec **Ventoy**, copiez l'ISO sur la clé et choisissez le **mode normal** (*Boot in normal
+   mode*). Le mode GRUB2 ne marche pas encore : l'écran devient noir et le PC redémarre tout seul.
 5. Éteignez, maintenez **Volume −** et appuyez sur **Marche** pour démarrer sur la clé
    (ou Volume + et Marche → *Boot configuration*).
 6. Installez. Le chiffrement de la partition Fedora est pris en charge : le clavier
@@ -84,7 +104,7 @@ puis sous Fedora : `sudo sl7-firmware --windows /run/media/$USER/<clé>`.
 
 ### Sur une Fedora 45 (aarch64) existante
 
-Téléchargez les RPM de la dernière version publiée, puis :
+Aucun RPM n'est encore publié : compilez-les avec `./build-all.sh`, puis, dans `out/rpms` :
 
 ```sh
 sudo dnf install ./kernel-sl7-*.rpm ./sl7-base-*.rpm ./iptsd-*.rpm ./sl7-sensors-*.rpm \

@@ -12,10 +12,19 @@ X1E80100). This project provides:
 - a few GNOME improvements (face recognition in Settings, a 5 % battery icon, a lock
   screen that stays visible);
 - an **optional and experimental** EL2 mode for KVM virtualization (GNOME Boxes);
-- a live/installer ISO image.
+- the scripts to build a live/installer ISO image.
 
-> **Status: beta.** Developed and used daily on a Surface Laptop 7 **13.8"** (X1E80100).
-> The 15" model gets the same kernel and device tree but has not been tested.
+> [!WARNING]
+> **This project is still experimental.** Expect bugs, including crashes: back up your data
+> first, keep Windows installed, and do not rely on it for important work. No warranty, use
+> it at your own risk.
+>
+> - Developed and tested on a single Surface Laptop 7 **13.8"** (X1E80100). The 15" model
+>   gets the same kernel but has **not been tested**.
+> - **Known crash:** with an external monitor connected, the laptop can restart when waking
+>   from sleep, and unsaved work is lost. Unplug the monitor before sleep.
+> - **No ISO image or RPM packages are published yet**, only the sources: for now you have to
+>   [build them](#building).
 
 ## Hardware status (13.8")
 
@@ -30,7 +39,7 @@ X1E80100). This project provides:
 | GPU acceleration | ✅ | needs the GPU firmware, see below |
 | USB-C (both orientations, DisplayPort, PD) | ✅ | ps883x fix included |
 | USB-A | ✅ | does not charge phones (also on Windows) |
-| Suspend (s2idle) | ✅ | about 3 %/h |
+| Suspend (s2idle) | ⚠️ | uses about 3 %/h; **can crash on wake-up with an external monitor connected** (being investigated) |
 | Front camera (OV02C10) | ✅ | |
 | IR camera + face unlock (Howdy) | ✅ | `howdy-sl7` + firmware patch from Windows |
 | Ambient light sensor, automatic brightness | ✅ | `sl7-sensors` |
@@ -53,19 +62,27 @@ sudo sl7-firmware --windows /mnt/win   # or give the mount point
 
 Without this firmware Fedora works, but without GPU acceleration, sound or battery level.
 
-**Windows encrypted with BitLocker?** Linux cannot read it. In Windows, run
-[`copy-sl7-firmware.ps1`](packages/sl7-base/copy-sl7-firmware.ps1) (also installed in
-`/usr/share/sl7-base/`) to copy the ~60 MB of needed files to a USB stick:
+**Windows encrypted with BitLocker?** (Windows 11 turns on "Device encryption" by default.)
+Linux cannot read it, so copy the ~60 MB of needed files to a USB stick from Windows:
+double-click [`copy-sl7-firmware.cmd`](packages/sl7-base/copy-sl7-firmware.cmd) (keep
+[`copy-sl7-firmware.ps1`](packages/sl7-base/copy-sl7-firmware.ps1) next to it), pick the stick
+in the list and confirm. The files go to `<stick>\sl7-firmware\`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File copy-sl7-firmware.ps1 E:\
-```
+Then boot Fedora with the stick plugged in: `sl7-firmware.service` finds the files by itself,
+in the live session and at the first boot of the installed system (keep the stick plugged in,
+then reboot once more). A **Ventoy** stick can hold both the ISO and the firmware; a stick
+written with Fedora Media Writer or `dd` cannot, use a second stick. By hand:
+`sudo sl7-firmware` (searches the sticks too) or
+`sudo sl7-firmware --windows /run/media/$USER/<stick>/sl7-firmware`.
 
-then in Fedora: `sudo sl7-firmware --windows /run/media/$USER/<stick>`.
+In the live session, GPU acceleration and the IR camera work right away; sound needs the
+installed system (the audio DSP is already running without its firmware when the stick is read).
 
 ## Installation
 
 ### From the ISO
+
+Not published yet: build it first (`./build-all.sh`, then `sudo iso/build-iso.sh`).
 
 1. In Windows: if the disk is encrypted (BitLocker / "Device encryption"), either turn it
    off, or keep your recovery key and copy the firmware to a USB stick first (see
@@ -75,6 +92,8 @@ then in Fedora: `sudo sl7-firmware --windows /run/media/$USER/<stick>`.
 3. Turn off **Secure Boot**: shut down, hold **Volume Up** and press **Power** → *Security*.
    `kernel-sl7` is not signed by Fedora.
 4. Write the ISO to a USB stick (Fedora Media Writer, `dd`).
+   With **Ventoy**, copy the ISO to the stick and choose **Boot in normal mode**. GRUB2 mode
+   does not work yet: the screen goes black and the laptop restarts by itself.
 5. Shut down, hold **Volume Down** and press **Power** to boot from USB
    (or Volume Up + Power → *Boot configuration*).
 6. Install. Encrypting the Fedora partition is supported: the keyboard works at the
@@ -82,7 +101,7 @@ then in Fedora: `sudo sl7-firmware --windows /run/media/$USER/<stick>`.
 
 ### On an existing Fedora 45 (aarch64)
 
-Download the RPMs of the latest release, then:
+No RPMs are published yet: build them with `./build-all.sh`, then, in `out/rpms`:
 
 ```sh
 sudo dnf install ./kernel-sl7-*.rpm ./sl7-base-*.rpm ./iptsd-*.rpm ./sl7-sensors-*.rpm \
