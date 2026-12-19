@@ -37,6 +37,7 @@ X1E80100). This project provides:
 | Wi-Fi, Bluetooth | ✅ | AirDrop (experimental): [fedora-surface-laptop-7-airdrop](https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7-airdrop) |
 | Audio, battery, charging | ✅ | needs the DSP firmware, see below |
 | GPU acceleration | ✅ | needs the GPU firmware, see below |
+| Hardware video decoding/encoding (Iris) | ✅ | H.264 and VP9 decoding, H.264 encoding verified (GStreamer); needs the firmware copied from Windows, see below; DRM-protected video (Netflix…) is still decoded by the CPU; Fedora's ffmpeg only does VP9 in hardware |
 | USB-C (both orientations, DisplayPort, PD) | ✅ | ps883x fix included |
 | USB-A | ✅ | does not charge phones (also on Windows) |
 | Suspend (s2idle) | ⚠️ | uses about 3 %/h; **can crash on wake-up with an external monitor connected** (being investigated) |

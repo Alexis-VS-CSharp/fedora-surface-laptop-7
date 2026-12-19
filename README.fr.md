@@ -38,6 +38,7 @@ X1E80100). Ce projet fournit :
 | Wi-Fi, Bluetooth | ✅ | AirDrop (expérimental) : [fedora-surface-laptop-7-airdrop](https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7-airdrop) |
 | Son, batterie, charge | ✅ | nécessite le firmware des DSP, voir plus bas |
 | Accélération graphique | ✅ | nécessite le firmware du GPU, voir plus bas |
+| Décodage/encodage vidéo matériel (Iris) | ✅ | décodage H.264 et VP9, encodage H.264 vérifiés (GStreamer) ; nécessite le firmware copié depuis Windows, voir plus bas ; les vidéos protégées par DRM (Netflix…) restent décodées par le processeur ; le ffmpeg de Fedora ne gère que le VP9 en matériel |
 | USB-C (deux sens, DisplayPort, PD) | ✅ | correctif ps883x inclus |
 | USB-A | ✅ | ne recharge pas les téléphones (sous Windows non plus) |
 | Veille (s2idle) | ⚠️ | consomme environ 3 %/h ; **peut planter au réveil avec un écran externe branché** (en cours d'analyse) |
