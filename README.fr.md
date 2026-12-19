@@ -35,7 +35,7 @@ X1E80100). Ce projet fournit :
 | Clavier, y compris au déverrouillage d'un disque chiffré | ✅ | `sl7-base` ajoute l'agrégateur Surface à l'initramfs |
 | Pavé tactile (multipoint, gestes) | ✅ | nécessite `iptsd` |
 | Écran tactile | ✅ | en I2C sur le 13,8" |
-| Wi-Fi, Bluetooth | ✅ | |
+| Wi-Fi, Bluetooth | ✅ | AirDrop (expérimental) : [fedora-surface-laptop-7-airdrop](https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7-airdrop) |
 | Son, batterie, charge | ✅ | nécessite le firmware des DSP, voir plus bas |
 | Accélération graphique | ✅ | nécessite le firmware du GPU, voir plus bas |
 | USB-C (deux sens, DisplayPort, PD) | ✅ | correctif ps883x inclus |

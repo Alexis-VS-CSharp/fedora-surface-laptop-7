@@ -34,7 +34,7 @@ X1E80100). This project provides:
 | Keyboard, also when unlocking an encrypted disk | ✅ | `sl7-base` adds the Surface aggregator to the initramfs |
 | Touchpad (multi-touch, gestures) | ✅ | needs `iptsd` |
 | Touchscreen | ✅ | I2C on the 13.8" |
-| Wi-Fi, Bluetooth | ✅ | |
+| Wi-Fi, Bluetooth | ✅ | AirDrop (experimental): [fedora-surface-laptop-7-airdrop](https://github.com/Alexis-VS-CSharp/fedora-surface-laptop-7-airdrop) |
 | Audio, battery, charging | ✅ | needs the DSP firmware, see below |
 | GPU acceleration | ✅ | needs the GPU firmware, see below |
 | USB-C (both orientations, DisplayPort, PD) | ✅ | ps883x fix included |
